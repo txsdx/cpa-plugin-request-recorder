@@ -198,6 +198,11 @@ func (e *Engine) renderMarkdown(r *Record) ([]byte, error) {
 				return nil, err
 			}
 		}
+		if message.ContentExcerpt {
+			if err := write("> 内容节选\n\n"); err != nil {
+				return nil, err
+			}
+		}
 		if message.Content != "" {
 			content := message.Content + "\n\n"
 			if message.Kind != "text" {

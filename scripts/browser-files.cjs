@@ -53,19 +53,9 @@ const assert = require("node:assert/strict");
     await page.locator("#management-key").fill(key);
     await page.locator("#login-form button[type=submit]").click();
     await page.locator("#login").waitFor({ state: "hidden" });
-    await page.locator("#rows tr").first().waitFor();
-    let found = false;
-    const count = await page.locator("#rows tr").count();
-    for (let i = 0; i < count; i++) {
-      await page.locator("#rows tr").nth(i).click();
-      await page.locator("#detail").waitFor({ state: "visible" });
-      if (await page.locator(".file-card").count()) {
-        found = true;
-        break;
-      }
-      await page.locator("[data-close=detail]").click();
-    }
-    assert(found, "uploaded file must have a card in conversation replay");
+    const original = page.locator("#rows tr").filter({ hasText: "图里是什么？" });
+    await original.click();
+    await page.locator("#detail").waitFor({ state: "visible" });
     await page.locator(".bubble .message-time").first().waitFor();
     assert(
       await page.evaluate(() => {

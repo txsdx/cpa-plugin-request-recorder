@@ -347,3 +347,17 @@ func TestHistoryContinuesAfterRepeatedOverflow(t *testing.T) {
 		})
 	}
 }
+
+func TestBoundedHistoryMarksLatestExcerptWithoutCountingItAsOmitted(t *testing.T) {
+	s := conversationStore(t)
+	s.historyLimit = 1024
+	r := conversationTurn("excerpt", "bounded", "excerpt", chatRequest(chat("user", "retained prompt")), chatReply("latest "+strings.Repeat("回答", 512)), 1)
+	check(t, s.Save(r))
+	messages := conversationMessages(r)
+	if !r.HistoryPartial || len(messages) != 2 || !messages[1].ContentExcerpt || messages[1].OmittedMessages != 0 {
+		t.Fatalf("latest response excerpt should be separate from omitted messages: %+v", messages)
+	}
+	if !strings.HasPrefix(messages[1].Content, "latest ") || !strings.Contains(r.ResponseBody, strings.Repeat("回答", 512)) {
+		t.Fatal("response excerpt or original missing")
+	}
+}

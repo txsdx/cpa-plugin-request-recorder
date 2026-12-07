@@ -10,6 +10,7 @@ import (
 
 type Message struct {
 	ContextFingerprint string `json:"context_fingerprint,omitempty"`
+	ContentExcerpt     bool   `json:"content_excerpt,omitempty"`
 	OmittedMessages    int    `json:"omitted_messages,omitempty"`
 	contextID          string
 	RecordedAt         *time.Time `json:"recorded_at,omitempty"`

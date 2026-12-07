@@ -97,7 +97,7 @@ type contextPoint struct {
 }
 
 func observableContext(m *Message) bool {
-	return m.Kind != "reasoning" && m.Kind != "notice" && m.Choice == 0 &&
+	return !m.ContentExcerpt && m.Kind != "reasoning" && m.Kind != "notice" && m.Choice == 0 &&
 		m.Role != "system" && m.Role != "developer"
 }
 
@@ -437,7 +437,7 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 	}
 	r.HistoryPartial = false
 	for _, m := range finalMessages {
-		r.HistoryPartial = r.HistoryPartial || m.OmittedMessages > 0
+		r.HistoryPartial = r.HistoryPartial || m.OmittedMessages > 0 || m.ContentExcerpt
 	}
 	var warnings []string
 	for _, warning := range r.Warnings {

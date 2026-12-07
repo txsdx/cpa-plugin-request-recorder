@@ -24,7 +24,9 @@ CPU profile 中，v0.9.0 的主要开销来自内存复制、JSON 校验和字�
 
 ```bash
 go test -tags=nodynamic -c -o /tmp/recorder-bench ./internal/recorder
-/usr/bin/time -v /tmp/recorder-bench -test.run '^$'   -test.bench '^BenchmarkMultimodalHistory$/^hooks_parallel$'   -test.benchtime=4x -test.cpu=4 -test.cpuprofile=/tmp/recorder.cpu
+/usr/bin/time -v /tmp/recorder-bench -test.run '^$' \
+  -test.bench '^BenchmarkMultimodalHistory$/^hooks_parallel$' \
+  -test.benchtime=4x -test.cpu=4 -test.cpuprofile=/tmp/recorder.cpu
 go tool pprof -top /tmp/recorder-bench /tmp/recorder.cpu
 ```
 

@@ -7,7 +7,7 @@ import (
 )
 
 const inlinePrefix = "recorder-inline:"
-const partialHistoryWarning = "会话回放达到 max_body_bytes。已优先保留原有开头及最新一轮；省略范围在会话中标出。"
+const partialHistoryWarning = "会话回放达到 max_body_bytes。已在会话中标出省略范围和内容节选。"
 
 func inlineID(value string) string {
 	if id, ok := strings.CutPrefix(value, inlinePrefix); ok && validSHA256(id) {
@@ -22,7 +22,7 @@ func compactInline(messages []Message, sources map[string]string, newMessages bo
 	for i := range messages {
 		m := &messages[i]
 		if newMessages {
-			m.ContextFingerprint, m.contextID, m.OmittedMessages = "", "", 0
+			m.ContextFingerprint, m.contextID, m.OmittedMessages, m.ContentExcerpt = "", "", 0, false
 		}
 		replace := func(url *string, id func() string) {
 			if newMessages && strings.HasPrefix(*url, inlinePrefix) {
@@ -137,12 +137,12 @@ func boundedHistory(messages []Message, latest, limit int) (string, []Message, e
 	}
 	// If even the last message cannot fit, retain a short observed excerpt
 	// when it is text. The separately stored original remains available.
-	partial := false
 	if end == len(messages) && end > latest {
 		excerpt := messages[end-1]
 		if len(excerpt.Content) > 0 {
 			excerpt.ContextFingerprint, excerpt.contextID = "", ""
 			excerpt.Images, excerpt.Files = nil, nil
+			excerpt.ContentExcerpt = true
 			excerpt.Content = strings.ToValidUTF8(excerpt.Content[:min(len(excerpt.Content), max(0, budget/8))], "")
 			if excerpt.Content != "" {
 				excerpt.Content += "…"
@@ -154,7 +154,6 @@ func boundedHistory(messages []Message, latest, limit int) (string, []Message, e
 					end--
 					messages[end], entries[end] = excerpt, entry
 					budget -= len(entry) + 1
-					partial = true
 				}
 			}
 		}
@@ -166,28 +165,25 @@ func boundedHistory(messages []Message, latest, limit int) (string, []Message, e
 		start++
 	}
 	omitted := 0
-	if partial {
-		omitted++
-	}
 	for start > 0 && messages[start-1].OmittedMessages > 0 {
 		start--
 	}
 	for _, m := range messages[start:end] {
 		omitted += max(1, m.OmittedMessages)
 	}
-	gap := historyGap(omitted)
-	data, err := json.Marshal(gap)
-	if err != nil {
-		return "", nil, err
-	}
-	if len(data)+2 > limit {
-		return "[]", nil, nil
-	}
 	selected := make([][]byte, 0, start+1+len(entries)-end)
 	selected = append(selected, entries[:start]...)
-	selected = append(selected, data)
+	kept := append([]Message{}, messages[:start]...)
+	if omitted > 0 {
+		gap := historyGap(omitted)
+		data, err := json.Marshal(gap)
+		if err != nil {
+			return "", nil, err
+		}
+		selected = append(selected, data)
+		kept = append(kept, gap)
+	}
 	selected = append(selected, entries[end:]...)
-	kept := append(messages[:start:start], gap)
 	kept = append(kept, messages[end:]...)
 	size := 1
 	for _, entry := range selected {

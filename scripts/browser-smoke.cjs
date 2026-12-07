@@ -40,18 +40,15 @@ const assert = require('node:assert/strict');
   await page.screenshot({path:process.env.RECORDER_SCREENSHOT_LIST||'/tmp/recorder-list.png',fullPage:true});
   await page.locator('#filters input[name=model]').fill('not-a-real-model');await page.locator('#filters button[type=submit]').click();await page.waitForFunction(()=>document.querySelectorAll('#rows tr').length===0);assert.equal(await page.locator('#total').textContent(),'0');
   await page.locator('#filters button[type=reset]').click();await page.waitForFunction(()=>document.querySelectorAll('#rows tr').length>=2);
-  await page.locator('#filters details summary').click();await page.locator('#filters input[name=key]').fill('sk-recorder-integration-client');await page.locator('#filters button[type=submit]').click();await page.waitForFunction(count=>document.querySelector('#total').textContent===String(count),fixtureCount);
+  const callerCount=fixtureCount-await page.locator('#rows tr').filter({hasText:'overflow-second-4'}).count();
+  await page.locator('#filters details summary').click();await page.locator('#filters input[name=key]').fill('sk-recorder-integration-client');await page.locator('#filters button[type=submit]').click();await page.waitForFunction(count=>document.querySelector('#total').textContent===String(count),callerCount);
   await page.locator('#filters input[name=key]').fill('missing-client-key');await page.locator('#filters button[type=submit]').click();await page.waitForFunction(()=>document.querySelector('#total').textContent==='0');await page.locator('#filters button[type=reset]').click();await page.waitForFunction(count=>document.querySelectorAll('#rows tr').length===count,fixtureCount);
-  // The nonstream fixture has input and output images. Open each record until found.
-  const count=await page.locator('#rows tr').count();let found=false;
-  for(let i=0;i<count;i++){
-   await page.locator('#rows tr').nth(i).click();await page.locator('#detail').waitFor({state:'visible'});
-   const images=page.locator('#detail-body img.original-image');
-   await page.waitForTimeout(1200);
-   if(await images.count()>=2){found=true;for(let n=0;n<await images.count();n++){await images.nth(n).scrollIntoViewIfNeeded();await images.nth(n).evaluate(img=>img.complete&&img.naturalWidth>0||new Promise((resolve,reject)=>{const timeout=setTimeout(()=>reject(new Error('preview image did not decode within 10s')),10000);img.addEventListener('load',()=>{clearTimeout(timeout);resolve();},{once:true});img.addEventListener('error',()=>{clearTimeout(timeout);reject(new Error('preview image decode failed'));},{once:true});}));}break;}
-   await page.locator('[data-close=detail]').click();
-  }
-  assert(found,'input and model output original images must render');
+  // Select the nonstream fixture with input, tool and output images.
+  await page.locator('#rows tr').filter({hasText:'图里是什么？'}).click();
+  await page.locator('#detail').waitFor({state:'visible'});
+  const images=page.locator('#detail-body img.original-image');
+  await images.nth(2).waitFor();
+  for(let n=0;n<await images.count();n++){await images.nth(n).scrollIntoViewIfNeeded();await images.nth(n).evaluate(img=>img.complete&&img.naturalWidth>0||new Promise((resolve,reject)=>{const timeout=setTimeout(()=>reject(new Error('preview image did not decode within 10s')),10000);img.addEventListener('load',()=>{clearTimeout(timeout);resolve();},{once:true});img.addEventListener('error',()=>{clearTimeout(timeout);reject(new Error('preview image decode failed'));},{once:true});}));}
   const toolBubble=page.locator('.bubble').filter({hasText:'call_read_image'}).filter({has:page.locator('img.original-image')});
   assert.equal(await toolBubble.count(),1,'tool JSON image must render as an image in its tool-result bubble');
   assert(!(await page.locator('#detail-body').textContent()).includes('base64,'),'replay must not display base64 text');

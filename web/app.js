@@ -1138,6 +1138,7 @@ function bubble(m) {
       (roles[m.role] || m.role) + (kinds[m.kind] ? " · " + kinds[m.kind] : ""),
     ),
   );
+  if (m.content_excerpt) label.append(el("span", "", "内容节选"));
   if (m.name) label.append(el("span", "mono", m.name));
   if (m.tool_call_id) label.append(el("span", "mono", m.tool_call_id));
   if (m.choice) label.append(el("span", "", `候选 ${m.choice}`));
