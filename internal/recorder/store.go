@@ -47,6 +47,8 @@ type Store struct {
 	db                   *bolt.DB
 	limit                int64
 	historyLimit         int
+	archiveScans         chan struct{}
+	archiveFetches       chan struct{}
 	lastMaintenanceError string
 }
 
@@ -62,7 +64,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.AllocSize = 64 << 10
-	s := &Store{db: db, limit: 1 << 30, historyLimit: 64 << 20}
+	s := &Store{db: db, limit: 1 << 30, historyLimit: 64 << 20, archiveScans: make(chan struct{}, 1), archiveFetches: make(chan struct{}, 2)}
 	err = db.Update(func(tx *bolt.Tx) error {
 		if tx.Bucket(records) != nil && tx.Bucket(records).Stats().KeyN > 0 && (tx.Bucket(storageMeta) == nil || string(tx.Bucket(storageMeta).Get([]byte("record_layout"))) != "conversation-v1") {
 			return errors.New("旧数据库格式不再支持，请停止 CPA 并移走旧数据库后重启")
@@ -103,16 +105,21 @@ func (s *Store) Save(input *Record) error {
 	snapshot := *input
 	r := &snapshot
 	keys, err := s.prepareConversation(r)
+	if errors.Is(err, errObsoleteConversation) {
+		input.Summary = r.Summary
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	branchImages := map[string]bool{}
 	branchFiles := map[string]bool{}
 	if r.Branch != nil && (r.Branch.Status == "response" || r.Branch.Status == "context") {
-		for _, source := range recordImageSources(r, 128) {
+		messages := conversationMessages(r)
+		for _, source := range imageSources(messages, 128) {
 			branchImages[source.id] = true
 		}
-		for _, source := range recordFileSources(r, 128) {
+		for _, source := range fileSources(messages, 128) {
 			branchFiles[source.id] = true
 		}
 	}
@@ -130,6 +137,9 @@ func (s *Store) Save(input *Record) error {
 	err = s.view(func(tx *bolt.Tx) error {
 		for id, body := range chunks {
 			if tx.Bucket(bodyChunks).Get([]byte(id)) == nil {
+				if body == "" {
+					return errors.New("missing reused body chunk")
+				}
 				data, err := encodeBodyChunk(body)
 				if err != nil {
 					return err
@@ -158,6 +168,9 @@ func (s *Store) Save(input *Record) error {
 			if tx.Bucket(bodyChunks).Get(key) == nil {
 				data := encoded[chunkID]
 				if data == nil {
+					if body == "" {
+						return errors.New("missing reused body chunk")
+					}
 					data, err = encodeBodyChunk(body) // pruned between read/write transactions
 					if err != nil {
 						return err
@@ -215,11 +228,13 @@ func (s *Store) Save(input *Record) error {
 				}
 			}
 		}
-		if err := tx.Bucket(imageJobs).Put(id, []byte{1}); err != nil {
-			return err
+		if r.ImageCount > 0 || tx.Bucket(imageAssets).Get(id) != nil {
+			if err := queueArchiveJob(tx, imageJobs, id); err != nil {
+				return err
+			}
 		}
 		if r.FileCount > 0 || tx.Bucket(fileAssets).Get(id) != nil {
-			if err := tx.Bucket(fileJobs).Put(id, []byte{1}); err != nil {
+			if err := queueArchiveJob(tx, fileJobs, id); err != nil {
 				return err
 			}
 		}
@@ -267,17 +282,24 @@ func (s *Store) Save(input *Record) error {
 		return updateCatalogCounts(tx, before, &r.Summary)
 	})
 	if err == nil {
+		snapshot.inlineBodies, snapshot.inlineSources = nil, nil
 		*input = snapshot
 	}
 	return err
 }
 func (s *Store) Get(id string) (*Record, error) {
-	return s.getRecord(id, false)
+	return s.getRecordWithLimit(id, false, 0)
 }
 func (s *Store) getConversation(id string) (*Record, error) {
-	return s.getRecord(id, true)
+	return s.getRecordWithLimit(id, true, 0)
 }
 func (s *Store) getRecord(id string, historyOnly bool) (*Record, error) {
+	return s.getRecordWithLimit(id, historyOnly, 0)
+}
+func (s *Store) getArchiveConversation(id string) (*Record, error) {
+	return s.getRecordWithLimit(id, true, max(64<<20, s.historyLimit))
+}
+func (s *Store) getRecordWithLimit(id string, historyOnly bool, limit int) (*Record, error) {
 	var r *Record
 	err := s.view(func(tx *bolt.Tx) error {
 		b := tx.Bucket(records).Get([]byte(id))
@@ -290,8 +312,11 @@ func (s *Store) getRecord(id string, historyOnly bool) (*Record, error) {
 		if b == nil {
 			return ErrNotFound
 		}
-		var err error
-		r, err = decodeStoredRecordBodies(tx, b, historyOnly)
+		stored, err := readStoredRecord(b)
+		if err != nil {
+			return err
+		}
+		r, err = stored.loadBodies(tx, historyOnly, limit)
 		if err != nil {
 			return err
 		}

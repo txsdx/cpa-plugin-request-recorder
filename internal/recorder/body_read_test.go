@@ -20,6 +20,7 @@ func TestPooledBodyReadersRejectCorruptionAndReset(t *testing.T) {
 	if encoded[0] != 1 {
 		t.Fatal("fixture must be compressed")
 	}
+	scratch := make([]byte, maxChunkSize+1)
 	for _, corrupt := range []func([]byte){
 		func(b []byte) { b[len(b)-8] ^= 1 }, // invalid gzip CRC
 		func(b []byte) { binary.BigEndian.PutUint32(b[1:5], uint32(len(body)-1)) },
@@ -28,17 +29,17 @@ func TestPooledBodyReadersRejectCorruptionAndReset(t *testing.T) {
 	} {
 		bad := append([]byte(nil), encoded...)
 		corrupt(bad)
-		if _, err := decodeBodyChunk(id, bad); err == nil {
+		if _, err := decodeBodyChunk(id, bad, scratch); err == nil {
 			t.Fatal("accepted corrupt chunk")
 		}
-		got, err := decodeBodyChunk(id, encoded)
+		got, err := decodeBodyChunk(id, encoded, scratch)
 		check(t, err)
-		if got != body {
+		if string(got) != body {
 			t.Fatal("reader retained a prior chunk's state")
 		}
 	}
 	for _, missing := range []int{1, 4, 8} {
-		if _, err := decodeBodyChunk(id, encoded[:len(encoded)-missing]); err == nil {
+		if _, err := decodeBodyChunk(id, encoded[:len(encoded)-missing], scratch); err == nil {
 			t.Fatal("accepted a truncated gzip trailer despite matching decoded bytes")
 		}
 	}

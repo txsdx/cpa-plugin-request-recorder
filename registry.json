@@ -4,7 +4,7 @@
     {
       "id": "request-recorder",
       "name": "CPA Request Recorder · 请求记录",
-      "description": "只依据用户请求与 CPA 响应保留每个 API 用户最新完整会话，无需请求日志；回放文字、思考、工具与图片，WebP 预览、下载原图、一键导出含原图的完整 Markdown。需要 CPA plugin schema >= 6。",
+      "description": "只依据用户请求与 CPA 响应保留每个 API 用户最新会话并标注历史省略范围，无需请求日志；回放文字、思考、工具、图片与附件，WebP 预览、下载原图、一键导出含原图的 Markdown。需要 CPA plugin schema >= 6。",
       "author": "txsdx",
       "repository": "https://github.com/txsdx/cpa-plugin-request-recorder",
       "homepage": "https://github.com/txsdx/cpa-plugin-request-recorder#readme",

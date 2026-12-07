@@ -14,6 +14,7 @@ type Summary struct {
 	RequestID             string              `json:"request_id"`
 	ConversationStartedAt time.Time           `json:"conversation_started_at"`
 	ConversationTurns     int                 `json:"conversation_turns"`
+	HistoryPartial        bool                `json:"history_partial,omitempty"`
 	ConversationSteps     *int                `json:"conversation_steps,omitempty"`
 	ConversationTotals    *ConversationTotals `json:"conversation_totals,omitempty"`
 	LatestPrompt          string              `json:"latest_prompt"`
@@ -65,11 +66,15 @@ type ConversationBranch struct {
 	Status               string `json:"status"`
 }
 type Record struct {
+	ContextHead         string `json:"context_head,omitempty"`
+	inlineBodies        map[string]bodyManifest
+	inlineSources       map[string]string
 	ConversationHistory string `json:"conversation_history"`
 	Summary
 	InheritedResponseIDs []string       `json:"inherited_response_ids,omitempty"`
 	Images               []ImageAsset   `json:"images,omitempty"`
 	Files                []ArchiveAsset `json:"files,omitempty"`
+	ImageCount           int            `json:"image_count,omitempty"`
 	FileCount            int            `json:"file_count,omitempty"`
 	UsageAttempts        []UsageAttempt `json:"usage_attempts,omitempty"`
 	RequestBody          string         `json:"request_body"`

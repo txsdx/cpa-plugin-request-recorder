@@ -3,6 +3,7 @@ Usage: CPA_BIN=/path/to/cli-proxy-api python3 scripts/integration.py
 No real upstream account/key or paid API calls are used.
 """
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -25,6 +26,8 @@ FILE_BYTES = b'%PDF-1.7\nsynthetic uploaded file\x00\xff\n%%EOF\n'
 FILE_DATA = 'data:application/pdf;base64,' + base64.b64encode(FILE_BYTES).decode()
 FILE_NAME = '测试附件.pdf'
 KEY = 'sk-recorder-integration-client'
+OTHER_KEY = 'sk-recorder-integration-other'
+BODY_LIMIT = 256 * 1024
 MANAGEMENT = 'recorder-integration-management'
 
 class Mock(BaseHTTPRequestHandler):
@@ -77,7 +80,7 @@ remote-management:
   allow-remote: false
   secret-key: "{MANAGEMENT}"
   disable-control-panel: true
-api-keys: ["{KEY}"]
+api-keys: ["{KEY}", "{OTHER_KEY}"]
 request-log: false
 usage-statistics-enabled: true
 request-retry: 0
@@ -102,6 +105,7 @@ plugins:
     request-recorder:
       enabled: true
       db_path: "{work / 'recorder.db'}"
+      max_body_bytes: {BODY_LIMIT}
 '''
     (work/'config.yaml').write_text(config)
     def request(path, data=None, key=MANAGEMENT, session=None, extra_headers=None):
@@ -112,6 +116,14 @@ plugins:
         req=urllib.request.Request(f'http://127.0.0.1:{port}'+path, data=None if data is None else json.dumps(data).encode(),headers=headers)
         # Local HTTP checks must not go through the remote egress proxy.
         return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=15).read()
+    def settled_status():
+        for _ in range(100):
+            status = json.loads(request('/v0/management/plugins/request-recorder/status'))
+            if status['unmatched_usage'] == 0:
+                return status
+            time.sleep(.05)
+        return status
+
     output=(work/'host.log').open('w')
     proc=subprocess.Popen([str(Path(binary).resolve()),'-config',str(work/'config.yaml'),'--local-model'],cwd=work,stdout=output,stderr=subprocess.STDOUT)
     try:
@@ -143,7 +155,7 @@ plugins:
         records=None
         for _ in range(150):
             records=json.loads(request('/v0/management/plugins/request-recorder/records'))
-            if records['total']==2 and all(x['key_id'] and x['latest_response'] for x in records['items']):break
+            if records['total']==2 and all(x['key_id'] and x['latest_response'] and x.get('tokens') for x in records['items']):break
             time.sleep(.2)
         assert records['total']==2,records
         for item in records['items']:
@@ -212,7 +224,7 @@ plugins:
         for _ in range(150):
             updated=json.loads(request('/v0/management/plugins/request-recorder/records'))
             newest=next((item for item in updated['items'] if item['id']==stream_head['id']),{})
-            if updated['total']==2 and newest.get('conversation_turns')==2: break
+            if updated['total']==2 and newest.get('conversation_turns')==2 and (newest.get('conversation_totals') or {}).get('total_tokens')==520: break
             time.sleep(.2)
         assert updated['total']==2 and newest['request_id']!=stream_head['request_id'] and newest['conversation_turns']==2,updated
         history=json.loads(request('/v0/management/plugins/request-recorder/record?id='+stream_head['id']))
@@ -235,7 +247,7 @@ plugins:
         try: request(markdown_path,key=None)
         except urllib.error.HTTPError as e: assert e.code in (401,403)
         else: raise AssertionError('unauthenticated Markdown export allowed')
-        status=json.loads(request('/v0/management/plugins/request-recorder/status'))
+        status=settled_status()
         assert status['unmatched_usage']==0 and status['discarded_usage']==0,status
         assert status['refresh_interval_seconds']==1 and status['max_database_bytes']==1073741824
         assert 'logs_enabled' not in status and 'pending_logs' not in status
@@ -270,7 +282,7 @@ plugins:
                 request('/v1/responses',body,key=KEY,extra_headers=headers)
                 for _ in range(150):
                     selected=json.loads(request('/v0/management/plugins/request-recorder/records?session='+urllib.parse.quote(billing_id)))
-                    if selected['total']==1 and selected['items'][0]['conversation_turns']==turn and selected['items'][0].get('tokens',{}).get('TotalTokens')==260:break
+                    if selected['total']==1 and selected['items'][0]['conversation_turns']==turn and (selected['items'][0].get('tokens') or {}).get('TotalTokens')==260:break
                     time.sleep(.1)
                 assert selected['total']==1, (label,selected)
                 head=selected['items'][0]
@@ -293,7 +305,7 @@ plugins:
             request('/v1/responses',{'model':'responses-model','stream':True,'previous_response_id':anchor,'input':label+' question'},key=KEY,extra_headers=headers)
             for _ in range(150):
                 selected=json.loads(request('/v0/management/plugins/request-recorder/records?session=codex:'+label))
-                if selected['total']==1 and selected['items'][0].get('conversation_totals',{}).get('total_tokens')==260:break
+                if selected['total']==1 and (selected['items'][0].get('conversation_totals') or {}).get('total_tokens')==260:break
                 time.sleep(.1)
             assert selected['total']==1,(label,selected)
             head=selected['items'][0]
@@ -322,11 +334,58 @@ plugins:
         parent_after=json.loads(request('/v0/management/plugins/request-recorder/record?id='+stream_head['id']))
         assert parent_after['conversation']==history['conversation'], 'fork changed parent history'
         assert parent_after['record']['conversation_totals']==totals, 'fork changed parent accounting'
+        # Run two callers concurrently with the same explicit session value.
+        # Repeated visits to the history limit must keep each current response.
+        session = 'overflow-shared'
+        overflow_bytes = FILE_BYTES + b'background-overflow-fixture'
+        overflow_data = 'data:application/pdf;base64,' + base64.b64encode(overflow_bytes).decode()
+        def overflow_turn(key, label, turn):
+            parts = [{'type':'text','text':f'overflow-{label}-{turn} ' + 'x' * (100 * 1024)}]
+            if turn == 1:
+                parts.append({'type':'file','file':{'filename':'overflow.pdf','file_data':overflow_data}})
+            body = {'model':'mock-model','messages':[{'role':'user','content':parts}]}
+            return request('/v1/chat/completions',body,key=key,session=session)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for turn in range(1, 5):
+                futures = [pool.submit(overflow_turn, key, label, turn)
+                           for key, label in [(KEY, 'first'), (OTHER_KEY, 'second')]]
+                for future in futures:
+                    assert json.loads(future.result())['choices']
+        # The original must appear on disk before requesting any details or
+        # inventory from management, with request-log still disabled.
+        gathered = work/'recorder-files'/(hashlib.sha256(overflow_bytes).hexdigest()+'.bin')
+        for _ in range(100):
+            if gathered.exists(): break
+            time.sleep(.05)
+        assert gathered.read_bytes() == overflow_bytes
+        for _ in range(100):
+            selected = json.loads(request('/v0/management/plugins/request-recorder/records?session='+session))
+            if selected['total'] == 2 and all(item['conversation_turns'] == 4 for item in selected['items']): break
+            time.sleep(.05)
+        assert selected['total'] == 2, selected
+        for item in selected['items']:
+            label = 'first' if item['key_id'] == key_id else 'second'
+            other = 'second' if label == 'first' else 'first'
+            assert item['conversation_turns'] == 4 and item['history_partial'], item
+            root = '/v0/management/plugins/request-recorder'
+            detail = json.loads(request(root+'/record?id='+item['id']+'&view=chat'))
+            messages = detail['conversation']
+            assert any(m.get('omitted_messages',0) > 0 for m in messages), item
+            assert any(m['content'].startswith(f'overflow-{label}-1') for m in messages), item
+            assert any(m['content'].startswith(f'overflow-{label}-4') for m in messages), item
+            assert not any(m['content'].startswith(f'overflow-{other}-') for m in messages), item
+            assert messages[-1]['source'] == 'response', item
+            markdown = request(root+'/export/markdown?id='+item['id']).decode('utf-8')
+            assert markdown.startswith('# 部分会话记录') and '历史保留范围' in markdown
+            files = json.loads(request(root+'/files?record_id='+item['id']))['files']
+            assert len(files) == 1 and files[0]['status'] == 'ready', files
+            assert request(root+'/file?record_id='+item['id']+'&id='+files[0]['id']) == overflow_bytes
+
         final_records=json.loads(request('/v0/management/plugins/request-recorder/records'))
-        assert final_records['total']==7,final_records
-        status=json.loads(request('/v0/management/plugins/request-recorder/status'))
+        assert final_records['total']==9,final_records
+        status=settled_status()
         assert status['unmatched_usage']==0 and status['discarded_usage']==0,status
-        print(json.dumps({'result':'PASS','records':7,'stream_chunks':160,'checks':['native CPA loading','public GUI registration','management authentication','nonstream and SSE capture','usage join','native Responses complete final snapshot without logs','latest conversation replaces prior snapshot','authenticated full-history Markdown export with original images','input and output images','original uploaded file archiving and authenticated download','per-message request/response observation times','branch file inheritance','authenticated local image archive','image file persistence','compressed WebP preview and original download','CPAMC alias sync authentication','alias filtering','Cherry Agent prompt_cache_key incremental history','Codex Session-Id incremental history','Codex child Thread-Id isolation','Billing and client session ID filtering','sibling forks inherit exact response boundary and original images','branch accounting excludes inherited requests','parent remains unchanged'],'workdir':str(work),'port':port},ensure_ascii=False))
+        print(json.dumps({'result':'PASS','records':9,'stream_chunks':160,'checks':['native CPA loading','public GUI registration','management authentication','nonstream and SSE capture','usage join','native Responses complete final snapshot without logs','latest conversation replaces prior snapshot','authenticated full-history Markdown export with original images','input and output images','original uploaded file archiving and authenticated download','per-message request/response observation times','branch file inheritance','authenticated local image archive','image file persistence','compressed WebP preview and original download','CPAMC alias sync authentication','alias filtering','Cherry Agent prompt_cache_key incremental history','Codex Session-Id incremental history','Codex child Thread-Id isolation','Billing and client session ID filtering','sibling forks inherit exact response boundary and original images','branch accounting excludes inherited requests','parent remains unchanged','repeated overflow keeps latest turns with explicit gap ranges','concurrent callers with a shared session header stay isolated','original file archives before management record reads'],'workdir':str(work),'port':port},ensure_ascii=False))
         if os.environ.get('KEEP_RUNNING')=='1':
             print('KEEP_RUNNING: press Ctrl+C to stop',flush=True)
             while proc.poll() is None: time.sleep(1)

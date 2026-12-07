@@ -17,7 +17,7 @@ const APIBase = "/v0/management/plugins/" + PluginID
 const ResourceBase = "/v0/resource/plugins/" + PluginID
 
 // Version is injected from the validated release tag by the build.
-var Version = "0.9.0"
+var Version = "0.9.1"
 
 func Registration() map[string]any {
 	return map[string]any{"schema_version": 6, "metadata": map[string]any{
@@ -158,18 +158,12 @@ func (e *Engine) Management(req wire.ManagementRequest, web fs.FS) wire.Manageme
 				r.ConversationSteps = &steps
 				_ = e.store.fillConversationSteps(r.ID, r.RequestID, steps)
 			}
-			if r.Images == nil {
-				if !e.images.pending(r.ID) {
-					e.images.enqueue(r.ID)
-				}
-			} else {
-				for _, im := range r.Images {
-					if im.Status == "pending" || im.Status == "ready" && !e.images.exists(im) {
-						if !e.images.pending(r.ID) {
-							e.images.enqueue(r.ID)
-						}
-						break
+			for _, im := range r.Images {
+				if im.Status == "pending" || im.Status == "ready" && !e.images.exists(im) {
+					if !e.images.pending(r.ID) {
+						e.images.enqueue(r.ID)
 					}
+					break
 				}
 			}
 			e.images.decorate(messages, r.Images)
@@ -185,6 +179,10 @@ func (e *Engine) Management(req wire.ManagementRequest, web fs.FS) wire.Manageme
 					}
 				}
 			}
+			for i := range messages {
+				messages[i].ContextFingerprint = ""
+			}
+			r.ContextHead = ""
 			if chatOnly {
 				// Base64 originals must not travel in hidden raw fields when the
 				// browser only needs the conversation and WebP thumbnails.

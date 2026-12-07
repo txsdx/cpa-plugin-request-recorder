@@ -70,8 +70,13 @@ func TestConversationReplacesSnapshotsAndPreservesReasoningToolsImages(t *testin
 	assertConversationCount(t, s, 1)
 	got, err := s.Get(stable)
 	check(t, err)
-	if got.RequestID != "r3" || got.ConversationTurns != 3 || !strings.Contains(got.ConversationHistory, "original thought") || !strings.Contains(got.ConversationHistory, "data:image/png;base64,original") {
+	if got.RequestID != "r3" || got.ConversationTurns != 3 || !strings.Contains(got.ConversationHistory, "original thought") {
 		t.Fatalf("lost history: %s", got.ConversationHistory)
+	}
+	original, err := s.readInline(stable, inlinePrefix+imageID("data:image/png;base64,original"), 1024)
+	check(t, err)
+	if original != "data:image/png;base64,original" {
+		t.Fatal("original image bytes missing", original)
 	}
 	messages := conversationMessages(got)
 	found := false
@@ -173,7 +178,7 @@ func TestConversationScopeAndConfigurationAvoidFalseMerges(t *testing.T) {
 	assertConversationCount(t, s, 3)
 }
 
-func TestConversationLateKeyCoalescesOrphanAndHistoryLimitPreservesSnapshot(t *testing.T) {
+func TestConversationLateKeyCoalescesOrphanAndHistoryLimitKeepsLatest(t *testing.T) {
 	s := conversationStore(t)
 	first := conversationTurn("first", "k", "thread", chatRequest(chat("user", "first")), chatReply("one"), 1)
 	check(t, s.Save(first))
@@ -189,13 +194,11 @@ func TestConversationLateKeyCoalescesOrphanAndHistoryLimitPreservesSnapshot(t *t
 	}
 	s.historyLimit = len(orphan.ConversationHistory) + 100
 	oversize := conversationTurn("large", "k", "thread", chatRequest(chat("user", strings.Repeat("z", 4096))), chatReply("three"), 3)
-	if err := s.Save(oversize); !errors.Is(err, ErrConversationTooLarge) {
-		t.Fatal(err)
-	}
+	check(t, s.Save(oversize))
 	got, err := s.Get(first.ID)
 	check(t, err)
-	if got.RequestID != "orphan" {
-		t.Fatal("oversize erased complete snapshot")
+	if got.RequestID != "large" || !got.HistoryPartial || !strings.Contains(got.ConversationHistory, "three") || !strings.Contains(got.ConversationHistory, "first") || len(got.ConversationHistory) > s.historyLimit {
+		t.Fatal("overflow lost the latest reply or retained prefix", got.ConversationHistory)
 	}
 	check(t, s.Prune(0, 1))
 	got.StartedAt = time.Now().AddDate(0, 0, -10)

@@ -73,8 +73,14 @@ func (e *Engine) markdownImage(r *Record, image Image, d *markdownDocument) (str
 	if errors.Is(imageErr, errImageBusy) {
 		return "", imageErr
 	}
-	if len(data) == 0 && strings.HasPrefix(image.URL, "data:") {
-		data, mime, imageErr = inlineImage(image.URL, e.cfg.MaxImageBytes)
+	if len(data) == 0 {
+		source := image.URL
+		if inlineID(source) != "" {
+			source, imageErr = e.store.readInline(r.ID, source, e.cfg.MaxImageBytes)
+		}
+		if strings.HasPrefix(source, "data:") {
+			data, mime, imageErr = inlineImage(source, e.cfg.MaxImageBytes)
+		}
 	}
 	if len(data) == 0 {
 		reason := "原图尚未归档或不可用"
@@ -117,7 +123,11 @@ func (e *Engine) renderMarkdown(r *Record) ([]byte, error) {
 	if model == "" {
 		model = r.RequestedModel
 	}
-	if err := write("# 完整会话记录\n\n- 会话 ID：" + markdownLabel(r.ID) + "\n- 模型：" + markdownLabel(model) + "\n"); err != nil {
+	title := "# 完整会话记录"
+	if r.HistoryPartial {
+		title = "# 部分会话记录"
+	}
+	if err := write(title + "\n\n- 会话 ID：" + markdownLabel(r.ID) + "\n- 模型：" + markdownLabel(model) + "\n"); err != nil {
 		return nil, err
 	}
 	if r.KeyAlias != "" {
@@ -153,7 +163,7 @@ func (e *Engine) renderMarkdown(r *Record) ([]byte, error) {
 		}
 	}
 	roles := map[string]string{"system": "系统", "developer": "开发者", "user": "用户", "assistant": "模型", "tool": "工具"}
-	kinds := map[string]string{"reasoning": "思考 / 摘要", "tool_call": "工具调用", "tool_result": "工具返回", "attachment": "附件", "image": "图片", "notice": "上下文提示", "error": "错误"}
+	kinds := map[string]string{"reasoning": "思考 / 摘要", "tool_call": "工具调用", "tool_result": "工具返回", "attachment": "附件", "image": "图片", "notice": "上下文提示", "history_gap": "历史保留范围", "error": "错误"}
 	for i, message := range conversationMessages(r) {
 		role := roles[message.Role]
 		if role == "" {
@@ -216,7 +226,7 @@ func (e *Engine) renderMarkdown(r *Record) ([]byte, error) {
 }
 
 func (e *Engine) markdownResponse(id string) wire.ManagementResponse {
-	r, err := e.Get(id)
+	r, err := e.store.getConversation(id)
 	if errors.Is(err, ErrNotFound) {
 		return result(404, map[string]string{"error": "record not found"})
 	}

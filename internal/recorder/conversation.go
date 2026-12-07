@@ -9,18 +9,21 @@ import (
 )
 
 type Message struct {
-	RecordedAt *time.Time `json:"recorded_at,omitempty"`
-	TimeSource string     `json:"time_source,omitempty"`
-	ResponseID string     `json:"response_id,omitempty"`
-	Role       string     `json:"role"`
-	Kind       string     `json:"kind"`
-	Name       string     `json:"name,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	Content    string     `json:"content"`
-	Choice     int        `json:"choice,omitempty"`
-	Source     string     `json:"source"`
-	Images     []Image    `json:"images,omitempty"`
-	Files      []File     `json:"files,omitempty"`
+	ContextFingerprint string `json:"context_fingerprint,omitempty"`
+	OmittedMessages    int    `json:"omitted_messages,omitempty"`
+	contextID          string
+	RecordedAt         *time.Time `json:"recorded_at,omitempty"`
+	TimeSource         string     `json:"time_source,omitempty"`
+	ResponseID         string     `json:"response_id,omitempty"`
+	Role               string     `json:"role"`
+	Kind               string     `json:"kind"`
+	Name               string     `json:"name,omitempty"`
+	ToolCallID         string     `json:"tool_call_id,omitempty"`
+	Content            string     `json:"content"`
+	Choice             int        `json:"choice,omitempty"`
+	Source             string     `json:"source"`
+	Images             []Image    `json:"images,omitempty"`
+	Files              []File     `json:"files,omitempty"`
 }
 type Image struct {
 	ID     string `json:"id,omitempty"`
@@ -302,10 +305,9 @@ func geminiContent(m map[string]any) []Message {
 	return out
 }
 func requestMessages(raw string) []Message {
-	m := decode(raw)
-	if req := obj(m["request"]); req != nil {
-		m = req
-	}
+	return requestMessagesDecoded(raw, unwrapRequest(decode(raw)))
+}
+func requestMessagesDecoded(raw string, m map[string]any) []Message {
 	out := []Message{}
 	if m == nil {
 		if raw != "" {
@@ -450,8 +452,11 @@ func (b *streamBuilder) slot(key, role, kind string) *Message {
 	return &m
 }
 func responseMessages(raw string) []Message {
-	if m := decode(raw); m != nil {
-		return fullResponse(m)
+	return responseMessagesDecoded(raw, decode(raw))
+}
+func responseMessagesDecoded(raw string, decoded map[string]any) []Message {
+	if decoded != nil {
+		return fullResponse(decoded)
 	}
 	ev := events(raw)
 	if len(ev) == 0 {

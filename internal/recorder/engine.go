@@ -68,6 +68,7 @@ func (c Config) Validate() error {
 }
 
 type active struct {
+	saving   bool
 	record   Record
 	response bytes.Buffer
 	snapshot string
@@ -77,6 +78,9 @@ type Engine struct {
 	files             *assetArchive
 	images            *assetArchive
 	mu                sync.Mutex
+	persistMu         sync.Mutex
+	saving            sync.WaitGroup
+	closing           bool
 	store             *Store
 	cfg               Config
 	active            map[string]*active
@@ -130,6 +134,10 @@ func New(c Config) (*Engine, error) {
 func (e *Engine) Close() error {
 	close(e.stop)
 	<-e.done
+	e.mu.Lock()
+	e.closing = true
+	e.mu.Unlock()
+	e.saving.Wait()
 	imageErr := e.images.close()
 	fileErr := e.files.close()
 	e.mu.Lock()
@@ -151,13 +159,16 @@ func (e *Engine) error(err error) {
 	}
 }
 func (e *Engine) ensure(id string) *active {
-	if id == "" {
+	if id == "" || e.closing {
 		return nil
 	}
 	if _, done := e.finished[id]; done {
 		return nil
 	}
 	if a := e.active[id]; a != nil {
+		if a.saving {
+			return nil
+		}
 		return a
 	}
 	if _, skipped := e.skipped[id]; skipped {
@@ -216,19 +227,20 @@ func (e *Engine) Request(req wire.Request, after bool) error {
 	if r.RequestedModel == "" {
 		r.RequestedModel = req.Model
 	}
-	if r.ReasoningEffort == "" {
-		var b map[string]any
-		_ = json.Unmarshal(req.Body, &b)
-		r.ReasoningEffort = str(b["reasoning_effort"])
-		if rr, ok := b["reasoning"].(map[string]any); ok {
-			r.ReasoningEffort = str(rr["effort"])
-		}
-		if th, ok := b["thinking"].(map[string]any); ok && r.ReasoningEffort == "" {
-			r.ReasoningEffort = fmt.Sprint(th)
-		}
-	}
 	return nil
 }
+
+func reasoningEffort(body map[string]any) string {
+	effort := str(body["reasoning_effort"])
+	if reasoning := obj(body["reasoning"]); reasoning != nil {
+		effort = str(reasoning["effort"])
+	}
+	if thinking := obj(body["thinking"]); thinking != nil && effort == "" {
+		effort = fmt.Sprint(thinking)
+	}
+	return effort
+}
+
 func (e *Engine) metadata(r *Record, m map[string]any) {
 	if fork, ok := m["is_fork"].(bool); ok && fork {
 		r.IsFork = true
@@ -259,7 +271,7 @@ func (e *Engine) Response(req wire.Response, stream bool) error {
 		return nil
 	}
 	r := &a.record
-	if len(req.OriginalRequest) > 0 {
+	if len(req.OriginalRequest) > 0 && r.RequestSource != "host_original_request" {
 		e.used -= len(r.RequestBody)
 		a.size -= len(r.RequestBody)
 		r.RequestBody = e.capture(a, req.OriginalRequest)
@@ -279,8 +291,11 @@ func (e *Engine) Response(req wire.Response, stream bool) error {
 			r.FirstChunkMS = &v
 		}
 		{
-			snapshot, ok := callbackSnapshot(req.Body)
-			if !stream && json.Valid(req.Body) {
+			var snapshot string
+			var ok bool
+			if stream && len(req.Body) <= e.cfg.MaxBodyBytes {
+				snapshot, ok = callbackSnapshot(req.Body)
+			} else if !stream && len(req.Body) <= e.cfg.MaxBodyBytes && json.Valid(req.Body) {
 				snapshot, ok = string(req.Body), true
 			}
 			if ok && len(snapshot) <= e.cfg.MaxBodyBytes {
@@ -429,6 +444,8 @@ func applyUsage(r *Record, u wire.Usage) {
 }
 
 func (e *Engine) persist(a *active) error {
+	e.persistMu.Lock()
+	defer e.persistMu.Unlock()
 	parsed := true
 	if a.snapshot != "" {
 		a.record.ResponseBody = a.snapshot
@@ -440,12 +457,14 @@ func (e *Engine) persist(a *active) error {
 	if !parsed {
 		addWarning(&a.record, "流式最终结果未能解析，未保存中间事件")
 	}
-	updatePreviews(&a.record)
 	return e.store.Save(&a.record)
 }
 func (e *Engine) Complete(c wire.Completion) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.closing {
+		return nil
+	}
 	if _, done := e.finished[c.RequestID]; done {
 		return nil
 	}
@@ -457,12 +476,12 @@ func (e *Engine) Complete(c wire.Completion) error {
 	// Completion may be repeated by a host; do not overwrite a completed record.
 	a := e.active[c.RequestID]
 	if a == nil {
-		if _, err := e.store.Get(c.RequestID); err == nil {
+		if _, err := e.store.recordMetadata(c.RequestID); err == nil {
 			return nil
 		}
 		a = e.ensure(c.RequestID)
 	}
-	if a == nil {
+	if a == nil || a.saving {
 		return nil
 	}
 	r := &a.record
@@ -487,17 +506,21 @@ func (e *Engine) Complete(c wire.Completion) error {
 	if r.KeyID == "" {
 		addWarning(r, "宿主尚未提供 usage 中的 API key 信息")
 	}
-	if err := e.persist(a); err != nil {
+	// Keep this capture charged against max_memory_bytes and frozen until
+	// the store returns, while allowing unrelated request hooks to proceed.
+	a.saving = true
+	snapshot := *a
+	e.saving.Add(1)
+	e.mu.Unlock()
+	err := e.persist(&snapshot)
+	e.mu.Lock()
+	a.saving = false
+	defer e.saving.Done()
+	if err != nil {
 		e.error(err)
-		if errors.Is(err, ErrConversationTooLarge) {
-			e.used -= a.size
-			delete(e.active, c.RequestID)
-			e.dropped++
-			e.markFinished(c.RequestID)
-			return nil
-		}
 		return err
 	}
+	r = &snapshot.record
 	e.used -= a.size
 	delete(e.active, c.RequestID)
 	e.markFinished(c.RequestID)
@@ -505,7 +528,9 @@ func (e *Engine) Complete(c wire.Completion) error {
 		return nil // an older concurrent turn did not replace the latest head
 	}
 	e.rememberUsage(r)
-	e.images.enqueue(r.ID)
+	if r.ImageCount > 0 {
+		e.images.enqueue(r.ID)
+	}
 	if r.FileCount > 0 {
 		e.files.enqueue(r.ID)
 	}
@@ -545,7 +570,7 @@ func (e *Engine) maintain() {
 			e.drainUsage()
 			e.expireUsage(time.Now())
 			for id, a := range e.active {
-				if time.Since(a.record.StartedAt) > 30*time.Minute {
+				if !a.saving && time.Since(a.record.StartedAt) > 30*time.Minute {
 					a.record.Outcome = "incomplete"
 					a.record.CompletedAt = time.Now()
 					addWarning(&a.record, "30 分钟未收到结束事件")
@@ -557,10 +582,14 @@ func (e *Engine) maintain() {
 					delete(e.active, id)
 				}
 			}
-			if ticks%60 == 0 {
-				e.error(e.store.Prune(e.cfg.RetentionDays, e.cfg.MaxRecords))
-			}
 			e.mu.Unlock()
+			if ticks%60 == 0 {
+				if err := e.store.Prune(e.cfg.RetentionDays, e.cfg.MaxRecords); err != nil {
+					e.mu.Lock()
+					e.error(err)
+					e.mu.Unlock()
+				}
+			}
 			e.store.requestMaintenance()
 		}
 	}

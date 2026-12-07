@@ -30,6 +30,9 @@ type usageExecution struct {
 func (e *Engine) Usage(u wire.Usage) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.closing {
+		return nil
+	}
 	if u.RequestID == "" {
 		e.dropUsage(time.Now())
 		return nil
@@ -116,9 +119,25 @@ func (e *Engine) rememberUsage(r *Record) {
 }
 
 func (e *Engine) applyCurrentUsage(r *Record, u wire.Usage) error {
-	applyUsage(r, u)
-	if err := e.store.Save(r); err != nil {
-		return err
+	if (u.APIKey != "" && r.CallerScope == "" && r.KeyID != fingerprint(u.APIKey)) ||
+		(u.SessionID != "" && u.SessionID != r.SessionID) ||
+		(u.ParentSessionID != "" && u.ParentSessionID != r.ParentSessionID) {
+		// Late identity discovery can coalesce or inherit a conversation.
+		full, err := e.store.Get(r.ID)
+		if err != nil {
+			return err
+		}
+		r = full
+		applyUsage(r, u)
+		if err := e.store.Save(r); err != nil {
+			return err
+		}
+	} else {
+		updated, err := e.store.updateCurrentUsage(r, u)
+		if err != nil {
+			return err
+		}
+		r = updated
 	}
 	e.rememberUsage(r)
 	return nil
@@ -126,6 +145,9 @@ func (e *Engine) applyCurrentUsage(r *Record, u wire.Usage) error {
 
 func (e *Engine) applyUsageOwner(id string, u wire.Usage) (bool, error) {
 	if active := e.active[id]; active != nil {
+		if active.saving {
+			return false, nil
+		}
 		applyUsage(&active.record, u)
 		e.bindUsageOwner(u.RequestID, id)
 		return true, nil
@@ -150,7 +172,7 @@ func (e *Engine) applyUsageOwner(id string, u wire.Usage) (bool, error) {
 		return false, err
 	}
 	if current {
-		r, err := e.store.Get(ref.summary.ID)
+		r, err := e.store.recordMetadata(ref.summary.ID)
 		if err != nil {
 			return false, err
 		}
@@ -204,7 +226,7 @@ func (e *Engine) joinUsage(u wire.Usage) (bool, error) {
 	if e.active[u.RequestID] != nil {
 		return e.applyUsageOwner(u.RequestID, u)
 	}
-	if r, err := e.store.Get(u.RequestID); err == nil {
+	if r, err := e.store.recordMetadata(u.RequestID); err == nil {
 		if r.RequestID == "" || r.RequestID == u.RequestID {
 			return true, e.applyCurrentUsage(r, u)
 		}
@@ -257,7 +279,7 @@ func (e *Engine) joinUsage(u wire.Usage) (bool, error) {
 		if e.active[id] != nil || e.recentUsage[id] != nil {
 			return e.applyUsageOwner(id, u)
 		}
-		record, err := e.store.Get(r.ID)
+		record, err := e.store.recordMetadata(r.ID)
 		if err != nil {
 			return false, err
 		}

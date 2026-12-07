@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,9 @@ type ArchiveAsset struct {
 type ImageAsset = ArchiveAsset
 
 func imageID(source string) string {
+	if id := inlineID(source); id != "" {
+		return id
+	}
 	sum := sha256.Sum256([]byte(source))
 	return hex.EncodeToString(sum[:])
 }
@@ -204,11 +208,13 @@ func (a *assetArchive) worker() {
 			a.jobsMu.Lock()
 			a.processing[id] = true
 			a.jobsMu.Unlock()
-			complete := a.process(id)
+			generation, _ := a.inventory.generation(id)
+			complete := a.processGeneration(id, generation)
 			a.jobsMu.Lock()
-			dirty := a.jobs[id]
+			currentGeneration, _ := a.inventory.generation(id)
+			dirty := a.jobs[id] || currentGeneration != "" && currentGeneration != generation
 			if complete && !dirty {
-				_ = a.inventory.finish(id)
+				_ = a.inventory.finishGeneration(id, generation)
 			}
 			delete(a.jobs, id)
 			delete(a.processing, id)
@@ -225,10 +231,12 @@ func (a *assetArchive) worker() {
 type imageSource struct{ id, url, name string }
 
 func recordImageSources(r *Record, limit int) []imageSource {
+	return imageSources(conversationMessages(r), limit)
+}
+func imageSources(messages []Message, limit int) []imageSource {
 	sources := []imageSource{}
 	seen := map[string]bool{}
-	msgs := conversationMessages(r)
-	for _, m := range msgs {
+	for _, m := range messages {
 		for _, img := range m.Images {
 			if img.URL == "" {
 				continue
@@ -247,14 +255,27 @@ func recordImageSources(r *Record, limit int) []imageSource {
 	return sources
 }
 func (a *assetArchive) process(id string) bool {
-	if a.ctx.Err() != nil {
+	generation, err := a.inventory.generation(id)
+	return err == nil && a.processGeneration(id, generation)
+}
+
+func (a *assetArchive) processGeneration(id, generation string) bool {
+	select {
+	case a.store.archiveScans <- struct{}{}:
+	case <-a.ctx.Done():
 		return false
 	}
+	scanHeld := true
+	defer func() {
+		if scanHeld {
+			<-a.store.archiveScans
+		}
+	}()
 	a.jobsMu.Lock()
 	force := a.retries[id]
 	delete(a.retries, id)
 	a.jobsMu.Unlock()
-	r, err := a.store.getConversation(id)
+	r, err := a.store.getArchiveConversation(id)
 	if err != nil {
 		return false
 	}
@@ -263,6 +284,11 @@ func (a *assetArchive) process(id string) bool {
 		sources = recordFileSources(r, a.cfg.MaxImagesPerRecord)
 	} else {
 		sources = recordImageSources(r, a.cfg.MaxImagesPerRecord)
+	}
+	holdsLargeSource := slices.ContainsFunc(sources, func(src imageSource) bool { return len(src.url) > 16<<10 })
+	if !holdsLargeSource {
+		<-a.store.archiveScans
+		scanHeld = false
 	}
 	existing := map[string]ImageAsset{}
 	assets := r.Images
@@ -277,7 +303,7 @@ func (a *assetArchive) process(id string) bool {
 		asset, ok := existing[src.id]
 		if !ok {
 			asset = ImageAsset{ID: src.id, Status: "pending", Filename: src.name}
-			if !strings.HasPrefix(src.url, "data:") {
+			if len(src.url) <= 16<<10 && !strings.HasPrefix(src.url, "data:") && inlineID(src.url) == "" {
 				asset.SourceURL = src.url
 			}
 		}
@@ -291,8 +317,10 @@ func (a *assetArchive) process(id string) bool {
 		}
 		inventory = append(inventory, asset)
 	}
-	if err := a.inventory.set(id, inventory); err != nil {
-		return false
+	if assets == nil || !slices.Equal(assets, inventory) {
+		if err := a.inventory.setForGeneration(id, inventory, generation); err != nil {
+			return false
+		}
 	}
 	for i, src := range sources {
 		if a.ctx.Err() != nil {
@@ -301,28 +329,12 @@ func (a *assetArchive) process(id string) bool {
 		if inventory[i].Status != "pending" {
 			continue
 		}
-		if _, err := a.inventory.get(id); err != nil {
-			return false
-		}
 		asset := &inventory[i]
-		if !strings.HasPrefix(src.url, "data:") && !a.cfg.ArchiveRemoteImages {
+		if !strings.HasPrefix(src.url, "data:") && inlineID(src.url) == "" && !a.cfg.ArchiveRemoteImages {
 			asset.Status = "blocked"
 			asset.Error = "服务端远程资源保存已关闭"
 		} else {
-			ctx, cancel := context.WithTimeout(a.ctx, time.Duration(a.cfg.ImageDownloadTimeoutSeconds)*time.Second)
-			data, mime, err := a.fetcher.fetchAsset(ctx, src.url, a.cfg.MaxImageBytes, a.fileMode)
-			cancel()
-			if err == nil {
-				var hash string
-				hash, err = a.put(data)
-				if err == nil {
-					asset.Hash = hash
-					asset.MIME = mime
-					asset.Size = int64(len(data))
-					asset.Status = "ready"
-					asset.Error = ""
-				}
-			}
+			err := a.archiveSource(id, src, asset)
 			if err != nil {
 				if a.ctx.Err() != nil {
 					return false
@@ -334,11 +346,42 @@ func (a *assetArchive) process(id string) bool {
 				}
 			}
 		}
-		if err := a.inventory.set(id, inventory); err != nil {
+		if err := a.inventory.setForGeneration(id, inventory, generation); err != nil {
 			return false
 		}
 	}
 	return true
+}
+
+// Both archives share two payload slots, independent of their configured
+// worker counts. Each slot admits one asset up to its configured byte limit.
+func (a *assetArchive) archiveSource(recordID string, src imageSource, asset *ImageAsset) error {
+	select {
+	case a.store.archiveFetches <- struct{}{}:
+		defer func() { <-a.store.archiveFetches }()
+	case <-a.ctx.Done():
+		return a.ctx.Err()
+	}
+	if inlineID(src.url) != "" {
+		value, err := a.store.readInline(recordID, src.url, a.cfg.MaxImageBytes)
+		if err != nil {
+			return err
+		}
+		src.url = value
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, time.Duration(a.cfg.ImageDownloadTimeoutSeconds)*time.Second)
+	defer cancel()
+	data, mime, err := a.fetcher.fetchAsset(ctx, src.url, a.cfg.MaxImageBytes, a.fileMode)
+	if err != nil {
+		return err
+	}
+	hash, err := a.put(data)
+	if err != nil {
+		return err
+	}
+	asset.Hash, asset.MIME, asset.Size = hash, mime, int64(len(data))
+	asset.Status, asset.Error = "ready", ""
+	return nil
 }
 
 func imageExtension(mime string) string {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"strings"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -16,11 +17,11 @@ import (
 var conversationKeys = []byte("conversation_keys")
 var conversationAliases = []byte("conversation_aliases")
 var requestRecords = []byte("request_records")
-var ErrConversationTooLarge = errors.New("会话历史超过 max_body_bytes，已保留前一完整快照")
+var errObsoleteConversation = errors.New("obsolete conversation completion")
 
 func conversationMessages(r *Record) []Message {
 	var messages []Message
-	if r.ConversationHistory != "" && json.Unmarshal([]byte(r.ConversationHistory), &messages) == nil {
+	if r.ConversationHistory != "" && json.NewDecoder(strings.NewReader(r.ConversationHistory)).Decode(&messages) == nil {
 		for i := range messages {
 			normalizeToolImages(&messages[i])
 			normalizeMessageFiles(&messages[i])
@@ -34,8 +35,33 @@ func writeConversationField(h hash.Hash, value string) {
 	var length [8]byte
 	binary.BigEndian.PutUint64(length[:], uint64(len(value)))
 	h.Write(length[:])
-	_, _ = io.WriteString(h, value)
+	writeHashString(h, value)
 }
+
+func writeHashString(h hash.Hash, value string) {
+	const blockSize = 32 << 10
+	if len(value) <= blockSize {
+		_, _ = io.WriteString(h, value)
+		return
+	}
+	block := make([]byte, blockSize)
+	for len(value) > 0 {
+		n := copy(block, value)
+		_, _ = h.Write(block[:n])
+		value = value[n:]
+	}
+}
+
+func cachedContextID(m *Message) string {
+	if m.ContextFingerprint != "" {
+		return m.ContextFingerprint
+	}
+	if m.contextID == "" {
+		m.contextID = contextMessageID(*m)
+	}
+	return m.contextID
+}
+
 func contextMessageID(m Message) string {
 	h := sha256.New()
 	content := m.Content
@@ -70,30 +96,35 @@ type contextPoint struct {
 	role   string
 }
 
+func observableContext(m *Message) bool {
+	return m.Kind != "reasoning" && m.Kind != "notice" && m.Choice == 0 &&
+		m.Role != "system" && m.Role != "developer"
+}
+
 func contextPoints(messages []Message) []contextPoint {
 	h := sha256.New()
 	points := []contextPoint{}
-	for i, m := range messages {
+	for i := range messages {
+		m := &messages[i]
 		// Clients commonly omit past reasoning; retain it in the archive while
 		// matching only the observable conversation context they actually resend.
-		if m.Kind == "reasoning" || m.Kind == "notice" || m.Choice > 0 || m.Role == "system" || m.Role == "developer" {
+		if !observableContext(m) {
 			continue
 		}
-		writeConversationField(h, contextMessageID(m))
+		writeConversationField(h, cachedContextID(m))
 		points = append(points, contextPoint{hex.EncodeToString(h.Sum(nil)), i + 1, m.Role})
 	}
 	return points
 }
 func contextKey(scope, kind, digest string) string { return scope + "\x00" + kind + ":" + digest }
 
-func contextConfiguration(r *Record) string {
+func contextConfiguration(input []Message, body map[string]any) string {
 	h := sha256.New()
-	for _, message := range requestMessages(r.RequestBody) {
+	for i, message := range input {
 		if message.Role == "system" || message.Role == "developer" {
-			writeConversationField(h, contextMessageID(message))
+			writeConversationField(h, cachedContextID(&input[i]))
 		}
 	}
-	body := decode(r.RequestBody)
 	for _, field := range []string{"tools", "functions", "tool_choice", "response_format"} {
 		if value := body[field]; value != nil {
 			data, _ := json.Marshal(value)
@@ -110,19 +141,25 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 	if r.RequestID == "" {
 		r.RequestID = r.ID
 	}
-	input, output := requestMessages(r.RequestBody), responseMessages(r.ResponseBody)
-	var finalMessages []Message
-	setHistory := func(messages []Message) error {
-		resolveToolNames(messages)
-		if conversationMessageBytes(messages) > s.historyLimit {
-			return ErrConversationTooLarge
-		}
-		data, _ := json.Marshal(messages)
-		r.ConversationHistory = string(data)
-		finalMessages = messages
-		return nil
+	requestBody, responseBody := decode(r.RequestBody), decode(r.ResponseBody)
+	body := unwrapRequest(requestBody)
+	input := requestMessagesDecoded(r.RequestBody, body)
+	output := responseMessagesDecoded(r.ResponseBody, responseBody)
+	if r.ReasoningEffort == "" {
+		r.ReasoningEffort = reasoningEffort(requestBody)
 	}
-	responseID := str(decode(r.ResponseBody)["id"])
+	updateMessagePreviews(r, input, output)
+	var finalMessages []Message
+	var previous, parent *storedRecord
+	var observed []contextPoint
+	sources := map[string]string{}
+	setHistory := func(messages []Message, latest int) error {
+		resolveToolNames(messages)
+		var err error
+		r.ConversationHistory, finalMessages, err = boundedHistory(messages, latest, s.historyLimit)
+		return err
+	}
+	responseID := str(responseBody["id"])
 	for i := range output {
 		output[i].ResponseID = responseID
 		output[i].Source = "response"
@@ -131,11 +168,14 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 		input[i].Source = "request"
 	}
 	stampConversationTimes(input, output, r.StartedAt, r.CompletedAt)
-	previousResponseID := str(decode(r.RequestBody)["previous_response_id"])
+	compactInline(input, sources, true)
+	compactInline(output, sources, true)
+	previousResponseID := str(body["previous_response_id"])
 	linked := false
-	session := clientConversationID(r)
+	turn := codexTurnMetadata(r)
+	session := clientConversationIDDecoded(r, body, turn)
 	r.ClientSessionID = session
-	parentSession, fork := parentConversationIdentity(r, session)
+	parentSession, fork := parentConversationIdentityDecoded(r, session, body, turn)
 	r.IsFork = fork
 	branchCandidate := parentSession != "" || fork
 	scope := r.KeyID
@@ -146,15 +186,14 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 	var namespace string
 	contextIndex := func() {
 		if namespace == "" {
-			namespace = scope + "/config:" + contextConfiguration(r)
+			namespace = scope + "/config:" + contextConfiguration(input, requestBody)
 			points = contextPoints(input)
 		}
 	}
 	keys := []string{}
-	var previous, parent *Record
 	err := s.view(func(tx *bolt.Tx) error {
-		decoded := map[string]*Record{}
-		load := func(id string) (*Record, error) {
+		decoded := map[string]*storedRecord{}
+		load := func(id string) (*storedRecord, error) {
 			if found, ok := decoded[id]; ok {
 				return found, nil
 			}
@@ -162,11 +201,11 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 			if raw == nil {
 				return nil, nil
 			}
-			found, err := decodeStoredRecord(tx, raw)
+			found, err := readStoredRecord(raw)
 			if err == nil {
-				decoded[id] = found
+				decoded[id] = &found
 			}
-			return found, err
+			return &found, err
 		}
 		id := r.ID
 		old, err := load(id)
@@ -181,7 +220,7 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 		if scope == "" {
 			return nil
 		}
-		read := func(key string) (*Record, error) {
+		read := func(key string) (*storedRecord, error) {
 			value := tx.Bucket(conversationKeys).Get([]byte(key))
 			if value == nil {
 				return nil, nil
@@ -193,17 +232,17 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 			if err != nil {
 				return err
 			}
-			if found != nil && clientConversationID(found) == session {
+			if found != nil && found.ClientSessionID == session {
 				previous = found
 			}
 		}
-		if previousResponseID != "" && (previous == nil || branchMayInherit(previous, r)) {
+		if previousResponseID != "" && (previous == nil || branchMayInherit(&previous.Record, r)) {
 			found, err := read(contextKey(scope, "response", previousResponseID))
 			if err != nil {
 				return err
 			}
 			if found != nil && (previous == nil || found.ID != previous.ID) {
-				foundSession := clientConversationID(found)
+				foundSession := found.ClientSessionID
 				distinct := session != "" && foundSession != "" && session != foundSession
 				if distinct || branchCandidate && (found.Branch == nil || found.Branch.ParentSessionID != parentSession) {
 					parent = found
@@ -214,7 +253,7 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 				}
 			}
 		}
-		if branchCandidate && (previous == nil || branchMayInherit(previous, r)) {
+		if branchCandidate && (previous == nil || branchMayInherit(&previous.Record, r)) {
 			if parentSession != "" {
 				// An explicit parent wins over the global response index, which
 				// can refer to an ancestor when the parent inherited that response.
@@ -224,7 +263,7 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 				}
 				parent = found
 			}
-			if parent != nil && (previous != nil && parent.ID == previous.ID || clientConversationID(parent) == session && session != "") {
+			if parent != nil && (previous != nil && parent.ID == previous.ID || parent.ClientSessionID == session && session != "") {
 				parent = nil
 			}
 		}
@@ -235,7 +274,7 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 				if err != nil || found == nil {
 					return false, err
 				}
-				if foundSession := clientConversationID(found); session != "" && foundSession != "" && foundSession != session {
+				if foundSession := found.ClientSessionID; session != "" && foundSession != "" && foundSession != session {
 					return false, nil
 				}
 				previous = found
@@ -247,6 +286,9 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 				}
 			}
 			for i := len(points) - 1; i >= 0; i-- {
+				if found, err := lookup("head", points[i].digest); err != nil || found {
+					return err
+				}
 				if found, err := lookup("state", points[i].digest); err != nil || found {
 					return err
 				}
@@ -258,13 +300,25 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 		return nil, err
 	}
 	if previous != nil && previous.RequestID != r.RequestID && !r.StartedAt.IsZero() && previous.StartedAt.After(r.StartedAt) {
-		*r = *previous
-		var aliases []string
-		err := s.view(func(tx *bolt.Tx) error {
-			return json.Unmarshal(tx.Bucket(conversationAliases).Get([]byte(r.ID)), &aliases)
-		})
-		return aliases, err
+		r.Summary = previous.Summary
+		return nil, errObsoleteConversation
 	}
+	loadHistory := func(stored *storedRecord) ([]Message, error) {
+		if stored == nil {
+			return nil, nil
+		}
+		err := s.view(func(tx *bolt.Tx) error {
+			_, err := stored.loadBodies(tx, true, 0)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		messages := conversationMessages(&stored.Record)
+		compactInline(messages, sources, false)
+		return messages, nil
+	}
+
 	if previous != nil {
 		if previous.Branch != nil {
 			branch := *previous.Branch
@@ -273,7 +327,7 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 		r.InheritedResponseIDs = append([]string(nil), previous.InheritedResponseIDs...)
 		r.IsFork = r.IsFork || previous.IsFork
 		if session == "" {
-			session = clientConversationID(previous)
+			session = previous.ClientSessionID
 			r.ClientSessionID = session
 		}
 		r.ID = previous.ID
@@ -282,10 +336,15 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 			r.ConversationStartedAt = previous.StartedAt
 		}
 		r.ConversationTurns = previous.ConversationTurns
+		history, err := loadHistory(previous)
+		if err != nil {
+			return nil, err
+		}
 		if previous.RequestID == r.RequestID {
-			r.ConversationHistory = previous.ConversationHistory
+			if err := setHistory(history, len(history)); err != nil {
+				return nil, err
+			}
 		} else {
-			history := conversationMessages(previous)
 			if previousResponseID != "" {
 				end := responseHistoryEnd(history, previousResponseID)
 				if end > 0 {
@@ -296,8 +355,32 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 					history = nil
 				}
 			}
-			messages := mergeConversation(history, input, output, session != "" || linked)
-			if err := setHistory(messages); err != nil {
+			var messages []Message
+			var latest int
+			// An exact fingerprint of the previous observed head still
+			// identifies its continuation when its transcript has a gap.
+			headEnd := 0
+			if previous.HistoryPartial && previousResponseID == "" && previous.ContextHead != "" {
+				for _, point := range contextPoints(input) {
+					if point.digest == previous.ContextHead {
+						headEnd = point.end
+						break
+					}
+				}
+			}
+			if headEnd > 0 {
+				oldConfig, oldMessages := conversationConfiguration(history)
+				config, _ := conversationConfiguration(input)
+				if len(config) == 0 {
+					config = oldConfig
+				}
+				messages = append(append([]Message{}, config...), oldMessages...)
+				latest = len(messages)
+				messages = append(append(messages, input[headEnd:]...), output...)
+			} else {
+				messages, latest = mergeConversation(history, input, output, session != "" || linked)
+			}
+			if err := setHistory(messages, latest); err != nil {
 				return nil, err
 			}
 			r.ConversationTurns++
@@ -313,7 +396,7 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 		r.ConversationStartedAt = r.StartedAt
 		r.ConversationTurns = 1
 	}
-	if branchCandidate && (previous == nil || branchMayInherit(previous, r)) {
+	if branchCandidate && (previous == nil || branchMayInherit(&previous.Record, r)) {
 		branch := &ConversationBranch{Kind: "child", ParentSessionID: parentSession, ResponseID: previousResponseID}
 		if fork {
 			branch.Kind, r.IsFork = "fork", true
@@ -321,14 +404,18 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 		if parent != nil {
 			branch.ParentConversationID = parent.ID
 			if branch.ParentSessionID == "" {
-				branch.ParentSessionID = clientConversationID(parent)
+				branch.ParentSessionID = parent.ClientSessionID
 			}
 		}
-		inherited, status := inheritedBranchHistory(parent, input, previousResponseID)
+		parentHistory, err := loadHistory(parent)
+		if err != nil {
+			return nil, err
+		}
+		inherited, status := inheritedBranchHistory(parentHistory, parent != nil, input, previousResponseID)
 		branch.Status, r.Branch = status, branch
 		if len(inherited) > 0 {
-			messages := mergeConversation(inherited, withoutHistoryNotice(input), output, status == "response")
-			if err := setHistory(messages); err != nil {
+			messages, latest := mergeConversation(inherited, withoutHistoryNotice(input), output, status == "response")
+			if err := setHistory(messages, latest); err != nil {
 				return nil, err
 			}
 			r.InheritedResponseIDs = inheritedResponseIDs(inherited)
@@ -336,21 +423,45 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 	}
 	if r.ConversationHistory == "" {
 		messages := append(input, output...)
-		if err := setHistory(messages); err != nil {
+		if err := setHistory(messages, 0); err != nil {
 			return nil, err
 		}
 	}
-	if len(r.ConversationHistory) > s.historyLimit {
-		return nil, ErrConversationTooLarge
+	var prior *Record
+	if previous != nil {
+		prior = &previous.Record
 	}
-	updateConversationTotals(r, previous)
+	updateConversationTotals(r, prior)
 	if finalMessages == nil {
 		finalMessages = conversationMessages(r)
 	}
+	r.HistoryPartial = false
+	for _, m := range finalMessages {
+		r.HistoryPartial = r.HistoryPartial || m.OmittedMessages > 0
+	}
+	var warnings []string
+	for _, warning := range r.Warnings {
+		if warning != partialHistoryWarning {
+			warnings = append(warnings, warning)
+		}
+	}
+	r.Warnings = warnings
+	if r.HistoryPartial {
+		addWarning(r, partialHistoryWarning)
+	}
+	retainInline(r, finalMessages, sources, previous, parent)
+	if (session == "" || r.HistoryPartial) && previousResponseID == "" && len(output) > 0 {
+		observed = contextPoints(append(append([]Message{}, input...), output...))
+	}
+	r.ContextHead = ""
+	if len(observed) > 0 && observed[len(observed)-1].role == "assistant" {
+		r.ContextHead = observed[len(observed)-1].digest
+	}
 	steps := conversationSteps(finalMessages)
 	r.ConversationSteps = &steps
-	r.FileCount = 0
+	r.ImageCount, r.FileCount = 0, 0
 	for _, m := range finalMessages {
+		r.ImageCount += len(m.Images)
 		r.FileCount += len(m.Files)
 	}
 	if scope != "" {
@@ -367,6 +478,9 @@ func (s *Store) prepareConversation(r *Record) ([]string, error) {
 			keys = append(keys, contextKey(scope, "session", session))
 		} else {
 			contextIndex()
+			if r.HistoryPartial && r.ContextHead != "" {
+				keys = append(keys, contextKey(namespace, "head", r.ContextHead))
+			}
 			if len(points) > 0 {
 				keys = append(keys, contextKey(namespace, "input", points[len(points)-1].digest))
 			}
@@ -430,22 +544,6 @@ func saveConversationKeys(tx *bolt.Tx, r *Record, keys []string) error {
 		return tx.Bucket(requestRecords).Put([]byte(r.RequestID), id)
 	}
 	return nil
-}
-
-func conversationMessageBytes(messages []Message) int {
-	n := 0
-	for _, message := range messages {
-		n += len(message.Content) + len(message.Name) + len(message.ToolCallID) + 128
-		for _, image := range message.Images {
-			n += len(image.URL)
-		}
-	}
-	for _, m := range messages {
-		for _, f := range m.Files {
-			n += len(f.URL) + len(f.Filename) + len(f.Reference) + 128
-		}
-	}
-	return n
 }
 
 func mergeImageInventory(tx *bolt.Tx, from, to []byte) error {

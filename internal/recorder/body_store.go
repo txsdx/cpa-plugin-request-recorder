@@ -102,24 +102,24 @@ func encodeBodyChunk(body string) ([]byte, error) {
 	copy(out[5:], payload)
 	return out, nil
 }
-func decodeBodyChunk(id string, data []byte) (string, error) {
+func decodeBodyChunk(id string, data []byte, scratch []byte) ([]byte, error) {
 	if len(data) < 5 {
-		return "", errors.New("truncated body chunk")
+		return nil, errors.New("truncated body chunk")
 	}
 	size := int(binary.BigEndian.Uint32(data[1:5]))
 	if size < 1 || size > maxChunkSize {
-		return "", errors.New("invalid body chunk size")
+		return nil, errors.New("invalid body chunk size")
 	}
 	body := data[5:]
 	if data[0] == 1 {
 		r := bodyGzipReaders.Get().(*bodyGzipReader)
 		r.buffer.Reset(body)
 		if err := r.reader.Reset(&r.buffer); err != nil {
-			return "", errors.New("invalid compressed body chunk")
+			return nil, errors.New("invalid compressed body chunk")
 		}
 		// The extra byte detects expansion beyond the manifest and forces gzip
 		// to validate its trailer/CRC, even for an exactly sized payload.
-		decoded := make([]byte, size+1)
+		decoded := scratch[:size+1]
 		n := 0
 		var err error
 		for n < len(decoded) {
@@ -134,37 +134,56 @@ func decodeBodyChunk(id string, data []byte) (string, error) {
 		r.buffer.Reset(nil) // pooled readers must never retain a transaction's mmap
 		bodyGzipReaders.Put(r)
 		if err != nil && err != io.EOF {
-			return "", errors.New("body chunk decompression failed")
+			return nil, errors.New("body chunk decompression failed")
 		}
 		body = decoded[:n]
 	} else if data[0] != 0 {
-		return "", errors.New("unsupported body chunk codec")
+		return nil, errors.New("unsupported body chunk codec")
 	}
 	sum := sha256.Sum256(body)
-	if len(body) != size || hex.EncodeToString(sum[:]) != id {
-		return "", errors.New("body chunk integrity check failed")
+	if len(body) != size || stringHex(sum) != id {
+		return nil, errors.New("body chunk integrity check failed")
 	}
-	return string(body), nil
+	return body, nil
+}
+
+func stringHex(sum [32]byte) string {
+	var encoded [64]byte
+	hex.Encode(encoded[:], sum[:])
+	return string(encoded[:])
 }
 
 func prepareStoredRecord(r *Record) (storedRecord, map[string]string) {
 	stored := storedRecord{Record: *r, StorageVersion: 1, Bodies: map[string]bodyManifest{}}
 	stored.Images, stored.Files, stored.KeyAlias = nil, nil, ""
 	chunks := map[string]string{}
-	for name, field := range recordBodyFields(&stored.Record) {
-		if *field == "" {
-			continue
-		}
-		manifest := bodyManifest{Size: len(*field)}
-		splitBody(*field, func(body string) {
-			sum := sha256.Sum256([]byte(body))
-			id := hex.EncodeToString(sum[:])
+	add := func(name, value string) {
+		manifest := bodyManifest{Size: len(value)}
+		splitBody(value, func(body string) {
+			id := stringHex(sha256.Sum256([]byte(body)))
 			manifest.Chunks = append(manifest.Chunks, id)
 			chunks[id] = body
 		})
 		stored.Bodies[name] = manifest
-		*field = ""
 	}
+	for name, field := range recordBodyFields(&stored.Record) {
+		if *field != "" {
+			add(name, *field)
+			*field = ""
+		}
+	}
+	for name, manifest := range r.inlineBodies {
+		stored.Bodies[name] = manifest
+		for _, id := range manifest.Chunks {
+			if _, exists := chunks[id]; !exists {
+				chunks[id] = "" // The transaction reuses an existing chunk.
+			}
+		}
+	}
+	for name, value := range r.inlineSources {
+		add(name, value)
+	}
+	stored.inlineBodies, stored.inlineSources = nil, nil
 	return stored, chunks
 }
 func storedChunkIDs(raw []byte) (map[string]bool, error) {
@@ -188,21 +207,21 @@ func storedChunkIDs(raw []byte) (map[string]bool, error) {
 	}
 	return ids, nil
 }
-func decodeStoredRecord(tx *bolt.Tx, raw []byte) (*Record, error) {
-	return decodeStoredRecordBodies(tx, raw, false)
-}
-
-func decodeStoredRecordBodies(tx *bolt.Tx, raw []byte, historyOnly bool) (*Record, error) {
+func readStoredRecord(raw []byte) (storedRecord, error) {
 	var stored storedRecord
 	if err := json.Unmarshal(raw, &stored); err != nil {
-		return nil, err
+		return stored, err
 	}
 	if stored.StorageVersion != 1 {
-		return nil, errors.New("unsupported record storage version")
+		return stored, errors.New("unsupported record storage version")
 	}
-	fields := recordBodyFields(&stored.Record)
+	return stored, nil
+}
+
+func (stored *storedRecord) loadBodies(tx *bolt.Tx, historyOnly bool, limit int) (*Record, error) {
 	_, hasHistory := stored.Bodies["conversation_history"]
-	for name, field := range fields {
+	scratch := make([]byte, maxChunkSize+1)
+	for name, field := range recordBodyFields(&stored.Record) {
 		if historyOnly && hasHistory && name != "conversation_history" {
 			continue
 		}
@@ -210,32 +229,67 @@ func decodeStoredRecordBodies(tx *bolt.Tx, raw []byte, historyOnly bool) (*Recor
 		if !exists {
 			continue
 		}
-		if manifest.Size < 1 || len(manifest.Chunks) == 0 || manifest.Size < len(manifest.Chunks) || manifest.Size/maxChunkSize > len(manifest.Chunks) {
-			return nil, errors.New("invalid body manifest")
+		if limit > 0 && manifest.Size > limit {
+			return nil, errors.New("归档源超出后台读取上限")
 		}
-		var body strings.Builder
-		// Avoid repeated whole-body growth/copying while bounding speculative
-		// allocation when a locally damaged manifest is rejected below.
-		body.Grow(min(manifest.Size, 8<<20))
-		for _, id := range manifest.Chunks {
-			if !validSHA256(id) {
-				return nil, errors.New("invalid body reference")
-			}
-			chunk, err := decodeBodyChunk(id, tx.Bucket(bodyChunks).Get([]byte(id)))
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", name, err)
-			}
-			if len(chunk) > manifest.Size-body.Len() {
-				return nil, errors.New("body manifest length mismatch")
-			}
-			body.WriteString(chunk)
+		body, err := readBody(tx, manifest, scratch)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
 		}
-		if body.Len() != manifest.Size {
-			return nil, errors.New("body manifest length mismatch")
-		}
-		*field = body.String()
+		*field = body
 	}
 	return &stored.Record, nil
+}
+
+func readBody(tx *bolt.Tx, manifest bodyManifest, scratch []byte) (string, error) {
+	if manifest.Size < 1 || len(manifest.Chunks) == 0 || manifest.Size < len(manifest.Chunks) || manifest.Size/maxChunkSize > len(manifest.Chunks) {
+		return "", errors.New("invalid body manifest")
+	}
+	var body strings.Builder
+	body.Grow(min(manifest.Size, 8<<20))
+	for _, id := range manifest.Chunks {
+		if !validSHA256(id) {
+			return "", errors.New("invalid body reference")
+		}
+		chunk, err := decodeBodyChunk(id, tx.Bucket(bodyChunks).Get([]byte(id)), scratch)
+		if err != nil {
+			return "", err
+		}
+		if len(chunk) > manifest.Size-body.Len() {
+			return "", errors.New("body manifest length mismatch")
+		}
+		body.Write(chunk)
+	}
+	if body.Len() != manifest.Size {
+		return "", errors.New("body manifest length mismatch")
+	}
+	return body.String(), nil
+}
+
+// Only an inline asset belonging to this record can be resolved. Check its
+// encoded size before allocating or decompressing it.
+func (s *Store) readInline(id, ref string, maxBytes int64) (string, error) {
+	var value string
+	err := s.view(func(tx *bolt.Tx) error {
+		raw := tx.Bucket(records).Get([]byte(id))
+		if raw == nil {
+			return ErrNotFound
+		}
+		stored, err := readStoredRecord(raw)
+		if err != nil {
+			return err
+		}
+		manifest, ok := stored.Bodies[ref]
+		if !ok {
+			return ErrNotFound
+		}
+		if int64(manifest.Size) > (maxBytes+2)/3*4+4096 {
+			return errors.New("内嵌资源超过归档大小限制")
+		}
+		value, err = readBody(tx, manifest, make([]byte, maxChunkSize+1))
+		return err
+	})
+	return value, err
 }
 
 func releaseBodyChunk(tx *bolt.Tx, id string) error {

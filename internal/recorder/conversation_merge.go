@@ -17,9 +17,10 @@ func conversationConfiguration(messages []Message) ([]Message, []Message) {
 func conversationOverlap(previous, input []Message) (oldEnd, newEnd int) {
 	points := func(messages []Message) []contextPoint {
 		var result []contextPoint
-		for i, m := range messages {
-			if m.Kind != "reasoning" && m.Kind != "notice" && m.Choice == 0 && m.Role != "system" && m.Role != "developer" {
-				result = append(result, contextPoint{contextMessageID(m), i + 1, m.Role})
+		for i := range messages {
+			m := &messages[i]
+			if observableContext(m) {
+				result = append(result, contextPoint{cachedContextID(m), i + 1, m.Role})
 			}
 		}
 		return result
@@ -59,39 +60,45 @@ func conversationOverlap(previous, input []Message) (oldEnd, newEnd int) {
 	return oldEnd, newEnd
 }
 
-func mergeConversation(previous, input, output []Message, explicit bool) []Message {
+func mergeConversation(previous, input, output []Message, explicit bool) ([]Message, int) {
 	oldConfig, previous := conversationConfiguration(previous)
 	config, input := conversationConfiguration(input)
 	if len(config) == 0 {
 		config = oldConfig
 	}
-	oldPoints, newPoints := contextPoints(previous), contextPoints(input)
-	shared := 0
-	for shared < len(oldPoints) && shared < len(newPoints) && oldPoints[shared].digest == newPoints[shared].digest {
-		shared++
-	}
-	if explicit {
-		onlyUsers := len(newPoints) > 0
-		for _, point := range newPoints {
-			onlyUsers = onlyUsers && point.role == "user"
-		}
-		if onlyUsers {
-			shared = 0 // An incremental repeated question is not proof of a rewind.
-		}
-	}
 	merged := append([]Message{}, config...)
-	if shared > 0 {
-		merged = append(merged, previous[:oldPoints[shared-1].end]...)
-		merged = append(merged, input[newPoints[shared-1].end:]...)
-	} else if explicit {
-		oldEnd, newEnd := conversationOverlap(previous, input)
-		if oldEnd == 0 {
-			oldEnd = len(previous) // Incremental input without a repeated tail.
+
+	oldEnd, newEnd := 0, 0
+	if len(previous) > 0 {
+		// An explicit user-only request is incremental even if the same
+		// question appears in history. There is nothing to hash or align.
+		incremental := explicit
+		for i := range input {
+			if observableContext(&input[i]) && input[i].Role != "user" {
+				incremental = false
+				break
+			}
 		}
-		merged = append(merged, previous[:oldEnd]...)
-		merged = append(merged, input[newEnd:]...)
-	} else {
-		merged = append(merged, input...)
+		if incremental {
+			oldEnd = len(previous)
+		} else {
+			oldPoints, newPoints := contextPoints(previous), contextPoints(input)
+			shared := 0
+			for shared < len(oldPoints) && shared < len(newPoints) && oldPoints[shared].digest == newPoints[shared].digest {
+				shared++
+			}
+			if shared > 0 {
+				oldEnd, newEnd = oldPoints[shared-1].end, newPoints[shared-1].end
+			} else if explicit {
+				oldEnd, newEnd = conversationOverlap(previous, input)
+				if oldEnd == 0 {
+					oldEnd = len(previous)
+				}
+			}
+		}
 	}
-	return append(merged, output...)
+	merged = append(merged, previous[:oldEnd]...)
+	latest := len(merged)
+	merged = append(merged, input[newEnd:]...)
+	return append(merged, output...), latest
 }

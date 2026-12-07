@@ -90,8 +90,13 @@ func TestCherrySessionPreservesTrimmedToolHistoryAndDeveloperOrder(t *testing.T)
 		}
 	}
 	want := []string{"global instruction", "inspect file", "before tool", "{}", "file content", "after tool", "saved thought", "first answer", "follow up", "second answer"}
-	if fmt.Sprint(content) != fmt.Sprint(want) || !strings.Contains(second.ConversationHistory, "data:image/png;base64,original") {
+	if fmt.Sprint(content) != fmt.Sprint(want) {
 		t.Fatalf("lost/reordered transcript: %v", content)
+	}
+	original, err := s.readInline(second.ID, inlinePrefix+imageID("data:image/png;base64,original"), 1024)
+	check(t, err)
+	if original != "data:image/png;base64,original" {
+		t.Fatal("original image bytes missing", original)
 	}
 	regen := conversationTurn("r3", "key", "", request(`[{"role":"assistant","content":"first answer"},{"role":"user","content":"different follow up"}]`), chatReply("new branch"), 3)
 	check(t, s.Save(regen))

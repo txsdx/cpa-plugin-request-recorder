@@ -79,7 +79,10 @@ func hostConversationID(value string) string {
 }
 
 func clientConversationID(r *Record) string {
-	body := conversationBody(r)
+	return clientConversationIDDecoded(r, conversationBody(r), codexTurnMetadata(r))
+}
+
+func clientConversationIDDecoded(r *Record, body, turn map[string]any) string {
 	metadata := obj(body["metadata"])
 
 	// Claude's JSON/legacy user_id embeds a session, rather than identifying a
@@ -114,7 +117,6 @@ func clientConversationID(r *Record) string {
 	// agents must not collapse into their parent's session.
 	sid := sessionHeader(r.RequestHeaders, "Session-Id", "Session_id")
 	tid := sessionHeader(r.RequestHeaders, "Thread-Id", "Thread_id")
-	turn := codexTurnMetadata(r)
 	if sid == "" {
 		sid = sessionField(turn, "session_id")
 	}

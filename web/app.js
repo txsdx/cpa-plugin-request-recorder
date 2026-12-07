@@ -1130,6 +1130,7 @@ function bubble(m) {
     attachment: "附件",
     image: "原始图片",
     notice: "上下文提示",
+    history_gap: "历史保留范围",
     error: "错误",
   };
   label.append(

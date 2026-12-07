@@ -1,7 +1,7 @@
 GO ?= go
 GOOS ?= $(shell $(GO) env GOOS)
 GOARCH ?= $(shell $(GO) env GOARCH)
-VERSION ?= 0.9.0
+VERSION ?= 0.9.1
 EXT = so
 ifeq ($(GOOS),darwin)
 EXT = dylib

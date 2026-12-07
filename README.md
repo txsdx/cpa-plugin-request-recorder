@@ -32,15 +32,15 @@ CLIProxyAPI 的原生插件：在模型请求结束后更新完整会话，在 *
 
 Linux 包在 Debian 12 / glibc 环境原生编译，匹配所检查 CPA Dockerfile 的系统基线；Alpine / musl 和 Windows ARM64 不包含在这五种发布目标中。Docker 部署应按 **容器内部** 的 OS / 架构选择，不是按浏览器或宿主桌面系统选择。
 
-以 Linux amd64 `v0.9.0` 为例：
+以 Linux amd64 `v0.9.1` 为例：
 
-1. 下载 `request-recorder_0.9.0_linux_amd64.zip` 和 `checksums.txt`，放在同一目录。
+1. 下载 `request-recorder_0.9.1_linux_amd64.zip` 和 `checksums.txt`，放在同一目录。
 2. 校验并解压到 CPA 的插件目录：
 
    ```bash
    sha256sum --ignore-missing --check checksums.txt
    mkdir -p /path/to/CLIProxyAPI/plugins/linux/amd64
-   unzip request-recorder_0.9.0_linux_amd64.zip -d /path/to/CLIProxyAPI/plugins/linux/amd64
+   unzip request-recorder_0.9.1_linux_amd64.zip -d /path/to/CLIProxyAPI/plugins/linux/amd64
    ```
 
 3. 合并下面的插件配置，设置数据库持久化，然后重启 CPA。无需配置日志目录。
@@ -94,7 +94,7 @@ plugins:
     - "https://raw.githubusercontent.com/txsdx/cpa-plugin-request-recorder/main/registry.json"
 ```
 
-刷新商店，选择 `CPA Request Recorder · 请求记录`，点击安装。以后刷新检查更新，再点击更新即可。CPA 从仓库的**最新正式 Release**解析版本，自动选择 OS / CPU 对应 zip，校验 `checksums.txt`，并写入带版本的库文件（例如 `plugins/linux/amd64/request-recorder-v0.9.0.so`）。不要为了匹配版本再手动重命名 Release 的 zip 或库。
+刷新商店，选择 `CPA Request Recorder · 请求记录`，点击安装。以后刷新检查更新，再点击更新即可。CPA 从仓库的**最新正式 Release**解析版本，自动选择 OS / CPU 对应 zip，校验 `checksums.txt`，并写入带版本的库文件（例如 `plugins/linux/amd64/request-recorder-v0.9.1.so`）。不要为了匹配版本再手动重命名 Release 的 zip 或库。
 
 安装源解决的是下载安装和版本更新。仍需按本文配置数据库持久化；GUI 通过 CPAMC 插件资源打开。更新是否热加载或要求重启由 CPA 版本及运行平台决定。预发布版本不会被 GitHub latest 接口当作正式更新推送。
 
@@ -252,7 +252,7 @@ v0.8.1 可保留现有会话数据库，新请求按上述规则接续；不会�
 | `image_download_timeout_seconds` | `20` | 每张图片总下载超时，允许 1 至 120 秒 |
 | `retention_days` | `30` | 记录保留天数；`0` 不按时间删除 |
 | `max_records` | `100000` | 会话数量上限，每分钟清理；`0` 不限制 |
-| `max_body_bytes` | `67108864` | 每份用户请求 / CPA 响应及完整会话上限 64 MiB；采集超限标记截断，合并历史超限则保留前一快照并报告错误 |
+| `max_body_bytes` | `67108864` | 每份用户请求 / CPA 响应及会话回放上限 64 MiB；正文采集超限会标记截断，回放超限时继续记录最新一轮，优先保留此前历史并标示省略位置 |
 | `max_memory_bytes` | `268435456` | 正在采集正文的总预算 256 MiB；不是 Go 进程总 RSS 上限 |
 | `max_inflight` | `256` | 同时采集请求上限，超过时计入 `dropped_requests` |
 
@@ -310,7 +310,7 @@ v0.9.0 在对话回放中显示附件卡片，包括请求提供的文件名、�
 
 支持 Chat Completions `file.file_data`、Responses `input_file.file_data`、Claude `document.source`、Gemini `inlineData` / `fileData`，包括 base64、data URI、文本 document，以及公网 HTTPS 文件 URL。**只有 CPA 实际收到的原始文件数据或无需额外凭据的可下载链接才能归档**。只有上游 `file_id`、`gs://` / 私有文件引用、本机路径，或客户端已提取出的文本，不能恢复未发送给 CPA 的原文件。只有文件 ID 时显示不可获取；过期链接、非 HTTPS / 内网地址或归档失败会显示原因，可重试。
 
-文件默认保存到数据库旁的 `<数据库名>-files` 目录，例如 `data/request-recorder-files/`；Docker 需要与数据库和图片目录一起持久化。默认单文件 **32 MiB**、目录总容量 **2 GiB**、最多 **100000** 个去重文件、每个完整会话最多 **64** 个附件，后台并发 **1**、下载超时 **30 秒**。分别用 `max_file_bytes`、`max_file_storage_bytes`、`max_cached_files`、`max_files_per_record`、`file_workers`、`file_download_timeout_seconds` 调整，`files_dir` 自定义目录；`archive_remote_files: false` 只禁止远程下载，仍保存请求内嵌的文件。采集与完整会话仍受 `max_body_bytes` 限制，文件的 base64 传输会增加请求体大小。
+文件默认保存到数据库旁的 `<数据库名>-files` 目录，例如 `data/request-recorder-files/`；Docker 需要与数据库和图片目录一起持久化。默认单文件 **32 MiB**、目录总容量 **2 GiB**、最多 **100000** 个去重文件、每个完整会话最多 **64** 个附件，默认文件工作线程 **1**、下载超时 **30 秒**。分别用 `max_file_bytes`、`max_file_storage_bytes`、`max_cached_files`、`max_files_per_record`、`file_workers`、`file_download_timeout_seconds` 调整，`files_dir` 自定义目录；`archive_remote_files: false` 只禁止远程下载，仍保存请求内嵌的文件。采集与完整会话仍受 `max_body_bytes` 限制，文件的 base64 传输会增加请求体大小。
 
 文件归档任务可在队列满或重启后继续；旧记录首次打开时按需补归档。分支只继承已确认上下文中的附件，父记录清理不会破坏子分支仍引用的原文件。配额满时保留已归档文件，新文件显示失败；记录删除后，不再被任何记录引用的文件经过至少 5 分钟宽限，由每分钟清理任务删除。文件目录独立于 `max_database_bytes`，存储占用面板显示实际占用和文件容量上限。原始正文保留内嵌文件，聊天接口不传输这些 base64 字段。
 
@@ -350,7 +350,7 @@ v0.9.0 在对话回放中显示附件卡片，包括请求提供的文件名、�
 | --- | --- |
 | `GET /records` | 摘要列表、筛选、分页 |
 | `GET /record?id=…` | 最新会话原文与完整对话；GUI 初次打开用 `view=chat` 省略大正文，原文页签 / 导出再加载 |
-| `GET /export/markdown?id=…` | 下载完整会话 Markdown，内嵌可用原图；超出 max_body_bytes 返回 413，图片读取繁忙返回 429 |
+| `GET /export/markdown?id=…` | 下载已保留的会话 Markdown，标注回放省略范围并内嵌可用原图；超出 max_body_bytes 返回 413，图片读取繁忙返回 429 |
 | `GET /storage` | 活动文件、空闲页、容量淘汰、压缩去重后正文与整理状态 |
 | `POST /settings` | `{"refresh_interval_seconds":1,"ignore_rejected":true}`，可独立更新刷新间隔或忽略已拒绝条目的偏好 |
 | `GET /status` | 采集、用量、存储错误，以及图片目录 / 配额 / 待处理数 |
@@ -374,7 +374,7 @@ v0.8.2 优化默认每秒刷新的列表：总数与“忽略已拒绝”计数�
 
 在同一测试机的合成基准中，1 万条记录的未缓存首屏读取从约 272 ms / 45 MiB 临时分配降到约 1.4 ms / 234 KiB；未变化页的重复刷新约 0.14 ms / 106 KiB。约 2 MiB 会话回放的临时分配从约 55 MiB 降到约 26 MiB。方法、基线和限制见 [性能基准](docs/performance.md)。这些是单次操作的耗时 / 累计分配，不是你的 CPA 常驻内存测量。
 
-`max_memory_bytes` 默认 256 MiB，仅限制正在采集的正文预算，不是整个插件或 CPA 进程 RSS 的硬上限；不会启动就预分配满。长上下文合并、压缩 / JSON 临时对象、Go 运行时、数据库映射页和图片处理另计。WebP 压缩预览缓存上限 32 MiB / 64 项，一次只转换一张预览；默认图片下载并发 2，附件归档并发 1、单文件上限 32 MiB，点击下载的原文件也占用临时内存。大图首次解码和长会话结束时仍会出现 CPU / 内存峰值。浏览器关闭或未登录不会停止后台采集；没有请求、清理或图片任务时，后台只做轻量定时维护。
+`max_memory_bytes` 默认 256 MiB，仅限制正在采集的正文预算，不是整个插件或 CPA 进程 RSS 的硬上限；不会启动就预分配满。长上下文合并、压缩 / JSON 临时对象、Go 运行时、数据库映射页和图片处理另计。WebP 压缩预览缓存上限 32 MiB / 64 项，一次只转换一张预览；图片与附件归档共享 1 个历史读取槽位与 2 个原件处理槽位，每个原件受对应的单图或单文件上限约束。内嵌原件按内容分块存储，回放只保存引用。v0.9.0 的数据库仍可读取，旧历史在更新时转换，无须全库迁移。点击下载的原件也占用临时内存。大图首次解码和长会话结束时仍会出现 CPU / 内存峰值。浏览器关闭或未登录不会停止后台采集；没有请求、清理或图片任务时，后台只做轻量定时维护。
 
 首次打开现有会话数据库会从摘要建立一次计数索引，不读取或迁移正文；无需删除现有数据库。
 
@@ -394,7 +394,7 @@ make package                      # 动态库、单库 zip、checksums.txt
 CPA_BIN=/absolute/path/to/cli-proxy-api python3 scripts/integration.py
 ```
 
-实际验证 CPA 源码 `307803510bce87f986fcf7b1a84190f105c7b4aa`：动态库装载、CPAMC 菜单资源、管理鉴权、普通/160 分片流式请求、usage 关联、完整 Responses 结束快照直接保存、请求/响应原图文件落盘与鉴权读取、别名筛选、Cherry / Codex 增量会话归并、父子线程隔离、兄弟分支按响应边界继承原图、独立用量统计与 Billing 会话 ID 筛选均通过。没有连接真实用户的 CPA 实例；线上模型和各版本宿主的行为需要部署后验证。
+实际验证 CPA 8.1.17 源码 `b2e9927fc1f8be7e4c801f1bec58a8fe6c2a3f00`：动态库装载、CPAMC 菜单资源、管理鉴权、普通/160 分片流式请求、usage 关联、完整 Responses 结束快照直接保存、请求/响应原图文件落盘与鉴权读取、别名筛选、Cherry / Codex 增量会话归并、父子线程隔离、兄弟分支按响应边界继承原图、独立用量统计与 Billing 会话 ID 筛选均通过。没有连接真实用户的 CPA 实例；线上模型和各版本宿主的行为需要部署后验证。
 
 独立 GUI 开发服务器与插件共用实现，只用于开发，不是生产部署所必需的服务：
 

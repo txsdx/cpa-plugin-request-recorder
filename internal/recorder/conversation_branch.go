@@ -8,7 +8,10 @@ import (
 )
 
 func conversationBody(r *Record) map[string]any {
-	body := decode(r.RequestBody)
+	return unwrapRequest(decode(r.RequestBody))
+}
+
+func unwrapRequest(body map[string]any) map[string]any {
 	if nested := obj(body["request"]); nested != nil {
 		return nested
 	}
@@ -39,7 +42,10 @@ func forkParentField(body, turn map[string]any) string {
 // ParentSessionID (also displayed by Billing) declares a relationship, not a
 // snapshot boundary. It must never authorize copying a parent's entire head.
 func parentConversationIdentity(r *Record, child string) (parent string, fork bool) {
-	body, turn := conversationBody(r), codexTurnMetadata(r)
+	return parentConversationIdentityDecoded(r, child, conversationBody(r), codexTurnMetadata(r))
+}
+
+func parentConversationIdentityDecoded(r *Record, child string, body, turn map[string]any) (parent string, fork bool) {
 	metadata := obj(body["metadata"])
 	claude := decode(str(metadata["user_id"]))
 	fork = r.IsFork && child != ""
@@ -145,11 +151,10 @@ func branchDescription(branch *ConversationBranch) string {
 
 // Return only the prefix proven by a response anchor or by the full context
 // the child actually resends. Parent IDs alone say nothing about the fork time.
-func inheritedBranchHistory(parent *Record, input []Message, responseID string) ([]Message, string) {
-	if parent == nil {
+func inheritedBranchHistory(history []Message, hasParent bool, input []Message, responseID string) ([]Message, string) {
+	if !hasParent {
 		return nil, "missing"
 	}
-	history := conversationMessages(parent)
 	if responseID != "" {
 		if end := responseHistoryEnd(history, responseID); end > 0 {
 			return history[:end], "response"

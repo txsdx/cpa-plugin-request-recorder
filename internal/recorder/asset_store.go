@@ -1,7 +1,9 @@
 package recorder
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -32,7 +34,14 @@ func (s archiveStore) get(id string) ([]ArchiveAsset, error) {
 	})
 	return out, err
 }
+
+var errArchiveJobChanged = errors.New("archive job changed")
+
 func (s archiveStore) set(id string, assets []ArchiveAsset) error {
+	return s.setForGeneration(id, assets, "")
+}
+
+func (s archiveStore) setForGeneration(id string, assets []ArchiveAsset, generation string) error {
 	raw, err := json.Marshal(assets)
 	if err != nil {
 		return err
@@ -40,6 +49,9 @@ func (s archiveStore) set(id string, assets []ArchiveAsset) error {
 	return s.update(len(raw), func(tx *bolt.Tx) error {
 		if tx.Bucket(records).Get([]byte(id)) == nil {
 			return ErrNotFound
+		}
+		if generation != "" && string(tx.Bucket(s.jobs).Get([]byte(id))) != generation {
+			return errArchiveJobChanged
 		}
 		return tx.Bucket(s.assets).Put([]byte(id), raw)
 	})
@@ -73,6 +85,31 @@ func (s archiveStore) pending(limit int) ([]string, error) {
 	})
 	return ids, err
 }
+func queueArchiveJob(tx *bolt.Tx, jobs, id []byte) error {
+	var generation [8]byte
+	binary.BigEndian.PutUint64(generation[:], uint64(tx.ID()))
+	return tx.Bucket(jobs).Put(id, generation[:])
+}
+
+func (s archiveStore) generation(id string) (string, error) {
+	var generation string
+	err := s.view(func(tx *bolt.Tx) error {
+		generation = string(tx.Bucket(s.jobs).Get([]byte(id)))
+		return nil
+	})
+	return generation, err
+}
+
+func (s archiveStore) finishGeneration(id, generation string) error {
+	return s.update(0, func(tx *bolt.Tx) error {
+		jobs := tx.Bucket(s.jobs)
+		if string(jobs.Get([]byte(id))) == generation {
+			return jobs.Delete([]byte(id))
+		}
+		return nil
+	})
+}
+
 func (s archiveStore) queue(id string) error {
 	queued := false
 	if err := s.view(func(tx *bolt.Tx) error {
@@ -91,7 +128,7 @@ func (s archiveStore) queue(id string) error {
 		if tx.Bucket(records).Get([]byte(id)) == nil {
 			return ErrNotFound
 		}
-		return tx.Bucket(s.jobs).Put([]byte(id), []byte{1})
+		return queueArchiveJob(tx, s.jobs, []byte(id))
 	})
 }
 func (s archiveStore) finish(id string) error {

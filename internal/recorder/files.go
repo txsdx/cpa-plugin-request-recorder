@@ -1,7 +1,9 @@
 package recorder
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"mime"
@@ -152,11 +154,24 @@ func normalizeMessageFiles(m *Message) {
 	m.Files, m.Content = parsed.Files, ""
 }
 
-func fileID(f File) string { return fingerprint("file\x00" + f.Filename + "\x00" + f.URL) }
+func fileID(f File) string {
+	if id := inlineID(f.URL); id != "" {
+		return id
+	}
+	h := sha256.New()
+	writeHashString(h, "file\x00")
+	writeHashString(h, f.Filename)
+	writeHashString(h, "\x00")
+	writeHashString(h, f.URL)
+	return hex.EncodeToString(h.Sum(nil))
+}
 func recordFileSources(r *Record, limit int) []imageSource {
+	return fileSources(conversationMessages(r), limit)
+}
+func fileSources(messages []Message, limit int) []imageSource {
 	var sources []imageSource
 	seen := map[string]bool{}
-	for _, m := range conversationMessages(r) {
+	for _, m := range messages {
 		for _, f := range m.Files {
 			if f.URL == "" {
 				continue

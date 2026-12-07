@@ -75,6 +75,7 @@ jobs:
         run: |
           go test -race ./...
           make package VERSION="$VERSION"
+          python3 scripts/check_plugin_version.py "$VERSION" dist/request-recorder.so
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-linux-${{ matrix.arch }}
@@ -145,6 +146,7 @@ jobs:
           CGO_ENABLED=1 go build -buildvcs=false -trimpath -buildmode=c-shared \
             -ldflags "-X github.com/txsdx/cpa-plugin-request-recorder/internal/recorder.Version=$VERSION" \
             -o "dist/request-recorder.${{ matrix.os == 'windows' && 'dll' || 'dylib' }}" ./cmd/plugin
+          python scripts/check_plugin_version.py "$VERSION" "dist/request-recorder.${{ matrix.os == 'windows' && 'dll' || 'dylib' }}"
           python scripts/package.py "$VERSION" "$GOOS" "$GOARCH" "${{ matrix.os == 'windows' && 'dll' || 'dylib' }}"
       - uses: actions/upload-artifact@v4
         with:
@@ -153,7 +155,7 @@ jobs:
           if-no-files-found: error
 
   runtime:
-    name: Real CPA Responses snapshots without request-log
+    name: CPA 8.1.17 recording without request-log
     needs: [validate, linux]
     runs-on: ubuntu-24.04
     steps:
@@ -161,7 +163,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: router-for-me/CLIProxyAPI
-          ref: 307803510bce87f986fcf7b1a84190f105c7b4aa
+          ref: b2e9927fc1f8be7e4c801f1bec58a8fe6c2a3f00
           path: cpa-source
           persist-credentials: false
       - uses: actions/setup-go@v6

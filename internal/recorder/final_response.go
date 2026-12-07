@@ -126,48 +126,76 @@ func FinalResponse(raw string) (string, bool) {
 }
 
 func previewText(messages []Message, role string) string {
-	var parts []string
+	var text strings.Builder
+	const limit = 800
+	size, parts := 0, 0
 	hasText := false
 	for _, m := range messages {
 		if m.Role == role && m.Kind == "text" && m.Content != "" {
 			hasText = true
+			break
 		}
+	}
+	appendPart := func(values ...string) bool {
+		if parts > 0 {
+			if size == limit {
+				return false
+			}
+			text.WriteByte('\n')
+			size++
+		}
+		parts++
+		for _, value := range values {
+			for _, r := range value {
+				if size == limit {
+					return false
+				}
+				text.WriteRune(r)
+				size++
+			}
+		}
+		return true
 	}
 	for _, m := range messages {
 		if m.Role != role || m.Kind == "tool_result" {
 			continue
 		}
+		complete := true
 		if m.Kind == "text" {
-			parts = append(parts, m.Content)
+			complete = appendPart(m.Content)
 		} else if len(m.Images) > 0 {
-			parts = append(parts, fmt.Sprintf("[原图 ×%d]", len(m.Images)))
+			complete = appendPart(fmt.Sprintf("[原图 ×%d]", len(m.Images)))
 		} else if len(m.Files) > 0 {
 			for _, file := range m.Files {
-				parts = append(parts, "[附件] "+file.Filename)
+				if !appendPart("[附件] ", file.Filename) {
+					complete = false
+					break
+				}
 			}
 		} else if m.Kind == "tool_call" {
-			parts = append(parts, "调用工具 "+m.Name+": "+m.Content)
-		} else if m.Kind == "reasoning" && !hasText && len(parts) == 0 {
-			parts = append(parts, "[思考] "+m.Content)
+			complete = appendPart("调用工具 ", m.Name, ": ", m.Content)
+		} else if m.Kind == "reasoning" && !hasText && parts == 0 {
+			complete = appendPart("[思考] ", m.Content)
+		}
+		if !complete {
+			return text.String() + "…"
 		}
 	}
-	if len(parts) == 0 && role == "assistant" {
+	if parts == 0 && role == "assistant" {
 		for _, m := range messages {
-			if m.Kind == "error" {
-				parts = append(parts, "[错误] "+m.Content)
+			if m.Kind == "error" && !appendPart("[错误] ", m.Content) {
+				return text.String() + "…"
 			}
 		}
 	}
-	text := strings.Join(parts, "\n")
-	chars := []rune(text)
-	if len(chars) > 800 {
-		text = string(chars[:800]) + "…"
-	}
-	return text
+	return text.String()
 }
 func updatePreviews(r *Record) {
 	// Retain only the latest user turn, grouping its text and image blocks.
-	request := requestMessages(r.RequestBody)
+	updateMessagePreviews(r, requestMessages(r.RequestBody), responseMessages(r.ResponseBody))
+}
+
+func updateMessagePreviews(r *Record, request, response []Message) {
 	start := -1
 	for i, m := range request {
 		if m.Role == "user" && m.Kind != "tool_result" {
@@ -179,5 +207,5 @@ func updatePreviews(r *Record) {
 	if start >= 0 {
 		r.LatestPrompt = previewText(request[start:], "user")
 	}
-	r.LatestResponse = previewText(responseMessages(r.ResponseBody), "assistant")
+	r.LatestResponse = previewText(response, "assistant")
 }
